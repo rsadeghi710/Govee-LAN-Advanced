@@ -5,6 +5,7 @@ from __future__ import annotations
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
@@ -16,13 +17,30 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
+    """Set up preset select entities and subscribe to dynamically added devices."""
     coord: GoveeStudioCoordinator = hass.data[DOMAIN]["coordinator"]
-    entities = [GoveeStudioPresetSelect(coord, dev["id"]) for dev in coord.data["devices"]]
-    async_add_entities(entities)
+    known_ids: set[str] = set()
+
+    def _add_new_selects() -> None:
+        new_entities: list[GoveeStudioPresetSelect] = []
+        for dev in coord.data["devices"]:
+            dev_id = dev["id"]
+            if dev_id not in known_ids:
+                known_ids.add(dev_id)
+                new_entities.append(GoveeStudioPresetSelect(coord, dev_id))
+        if new_entities:
+            async_add_entities(new_entities)
+
+    _add_new_selects()
+    entry.async_on_unload(coord.register_device_listener(_add_new_selects))
 
 
 class GoveeStudioPresetSelect(SelectEntity):
-    """Preset and animation dropdown selector for one Govee fixture."""
+    """Preset and animation dropdown selector grouped under each Govee device."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Preset"
+    _attr_icon = "mdi:palette-outline"
 
     def __init__(self, coordinator: GoveeStudioCoordinator, device_id: str) -> None:
         self._coord = coordinator
@@ -42,9 +60,19 @@ class GoveeStudioPresetSelect(SelectEntity):
             self._unsub()
 
     @property
-    def name(self) -> str:
-        dev = self._coord.get_device(self._device_id)
-        return f"{dev['name']} Preset" if dev else f"{self._device_id} Preset"
+    def available(self) -> bool:
+        return self._coord.get_device(self._device_id) is not None
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        dev = self._coord.get_device(self._device_id) or {}
+        sku = str(dev.get("sku") or "Govee LAN")
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._device_id)},
+            name=str(dev.get("name") or sku),
+            manufacturer="Govee",
+            model=sku,
+        )
 
     @property
     def options(self) -> list[str]:

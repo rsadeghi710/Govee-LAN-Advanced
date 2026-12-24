@@ -3,15 +3,93 @@
     "step": {
       "user": {
         "title": "Set up Govee Studio",
-        "description": "Adds the Govee Studio sidebar panel, local LAN UDP controller (ports 4001-4003), presets, timeline animations, and native light entities for your H60A1 and other Govee fixtures.",
+        "description": "Adds the Govee Studio sidebar panel, local LAN UDP controller (ports 4001-4003), presets, timeline animations, and native light devices for your H60A1 and other Govee fixtures.",
+        "data": {
+          "default_fps": "Default animation frame rate (FPS)",
+          "auto_scan": "Automatically scan local LAN on startup"
+        }
+      },
+      "manage": {
+        "title": "Add Govee Light",
+        "menu_options": {
+          "add_device": "Add a Govee Light by IP",
+          "scan_lan": "Scan Local LAN for Govee Lights"
+        }
+      },
+      "add_device": {
+        "title": "Add a Govee Light",
+        "description": "Make sure LAN Control is turned ON in the Govee Home app for this fixture.",
+        "data": {
+          "name": "Device Name",
+          "ip": "Local IPv4 Address",
+          "sku": "Model SKU (e.g. H60A1)",
+          "layout_type": "Fixture Layout",
+          "segment_count": "Number of Segments",
+          "protocol_mode": "LAN Protocol Mode",
+          "lan_enabled": "Enable Local LAN Control"
+        }
+      },
+      "scan_lan": {
+        "title": "Scan Local LAN",
+        "description": "Sends a UDP discovery probe on port 4001 and registers any LAN-enabled Govee lights as Home Assistant devices."
+      }
+    },
+    "error": {
+      "invalid_ip": "Please enter a valid IPv4 address (for example 192.168.1.50)."
+    },
+    "abort": {
+      "already_configured": "Govee Studio is already added. Use Configure on the Govee Studio integration card to scan or add lights.",
+      "device_added": "Light added! It now appears under Settings → Devices and inside Govee Studio.",
+      "scan_complete": "LAN scan finished. Any responding Govee lights have been added as Home Assistant devices."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Manage Govee Studio",
+        "menu_options": {
+          "add_device": "Add a Govee Light by IP",
+          "scan_lan": "Scan Local LAN for Govee Lights",
+          "remove_device": "Remove a Govee Light",
+          "settings": "Controller Settings"
+        }
+      },
+      "add_device": {
+        "title": "Add a Govee Light",
+        "description": "Make sure LAN Control is turned ON in the Govee Home app for this fixture.",
+        "data": {
+          "name": "Device Name",
+          "ip": "Local IPv4 Address",
+          "sku": "Model SKU (e.g. H60A1)",
+          "layout_type": "Fixture Layout",
+          "segment_count": "Number of Segments",
+          "protocol_mode": "LAN Protocol Mode",
+          "lan_enabled": "Enable Local LAN Control"
+        }
+      },
+      "scan_lan": {
+        "title": "Scan Local LAN",
+        "description": "Sends a UDP discovery probe on port 4001 and registers any LAN-enabled Govee lights as Home Assistant devices."
+      },
+      "remove_device": {
+        "title": "Remove a Govee Light",
+        "data": {
+          "device_id": "Light to remove"
+        }
+      },
+      "settings": {
+        "title": "Controller Settings",
         "data": {
           "default_fps": "Default animation frame rate (FPS)",
           "auto_scan": "Automatically scan local LAN on startup"
         }
       }
     },
+    "error": {
+      "invalid_ip": "Please enter a valid IPv4 address (for example 192.168.1.50)."
+    },
     "abort": {
-      "already_configured": "Govee Studio is already configured."
+      "no_devices": "No Govee lights are registered yet."
     }
   }
 }

@@ -133,6 +133,7 @@ class GoveeStudioCoordinator:
         self.data: dict[str, Any] = {"devices": [], "presets": [], "animations": []}
         self.lan = GoveeLanClient(hass.loop, on_discovered=self._on_udp_discovered)
         self._listeners: list[Callable[[], None]] = []
+        self._device_listeners: list[Callable[[], None]] = []
         self._anim_task: asyncio.Task[None] | None = None
         self.playback: dict[str, Any] | None = None
 
@@ -141,8 +142,20 @@ class GoveeStudioCoordinator:
         self._listeners.append(cb)
         return lambda: self._listeners.remove(cb) if cb in self._listeners else None
 
+    def register_device_listener(self, cb: Callable[[], None]) -> Callable[[], None]:
+        """Subscribe a platform callback to dynamically add new Home Assistant entities."""
+        self._device_listeners.append(cb)
+        return lambda: self._device_listeners.remove(cb) if cb in self._device_listeners else None
+
     def _notify_listeners(self) -> None:
         for cb in list(self._listeners):
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def _notify_device_listeners(self) -> None:
+        for cb in list(self._device_listeners):
             try:
                 cb()
             except Exception:
@@ -268,6 +281,8 @@ class GoveeStudioCoordinator:
 
         if added or updated:
             await self.async_save()
+            if added:
+                self._notify_device_listeners()
             self._notify_listeners()
         return {
             "discovered": discovered,
@@ -316,8 +331,28 @@ class GoveeStudioCoordinator:
         }
         self.data["devices"].append(dev)
         await self.async_save()
+        self._notify_device_listeners()
         self._notify_listeners()
         return dev
+
+    async def async_delete_device(self, device_id: str) -> bool:
+        """Delete a device from storage and remove its Home Assistant device registry entry."""
+        before = len(self.data["devices"])
+        self.data["devices"] = [d for d in self.data["devices"] if d["id"] != device_id]
+        if len(self.data["devices"]) == before:
+            return False
+        await self.async_save()
+        try:
+            from homeassistant.helpers import device_registry as dr
+
+            reg = dr.async_get(self.hass)
+            entry = reg.async_get_device(identifiers={("govee_studio", device_id)})
+            if entry:
+                reg.async_remove_device(entry.id)
+        except Exception:
+            pass
+        self._notify_listeners()
+        return True
 
     async def async_update_device_state(
         self, device_id: str, patch: dict[str, Any]

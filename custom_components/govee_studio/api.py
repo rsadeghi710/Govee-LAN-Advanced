@@ -77,11 +77,9 @@ class GoveeStudioDeviceDetailView(HomeAssistantView):
 
     async def delete(self, request, device_id: str):
         coord = _get_coordinator(request.app["hass"])
-        before = len(coord.data["devices"])
-        coord.data["devices"] = [d for d in coord.data["devices"] if d["id"] != device_id]
-        if len(coord.data["devices"]) == before:
+        deleted = await coord.async_delete_device(device_id)
+        if not deleted:
             return self.json({"error": "Device not found"}, status_code=404)
-        await coord.async_save()
         return self.json({"deleted": True})
 
 
