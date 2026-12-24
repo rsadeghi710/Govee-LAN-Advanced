@@ -1,0 +1,6 @@
+{
+  "name": "Govee Studio",
+  "description": "Home Assistant add-on for local LAN Govee lighting control, H60A1 dual-zone ring and main light segments, timeline animation editor, presets, MQTT discovery, and REST automation API.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

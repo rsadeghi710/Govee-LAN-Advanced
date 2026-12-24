@@ -1,0 +1,226 @@
+"""Authenticated REST API views for the Govee Studio Home Assistant panel."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from homeassistant.components.http import HomeAssistantView
+from homeassistant.core import HomeAssistant
+
+from .const import DOMAIN, WARM_WHITE_SWATCHES
+from .coordinator import GoveeStudioCoordinator
+
+
+def _get_coordinator(hass: HomeAssistant) -> GoveeStudioCoordinator:
+    return hass.data[DOMAIN]["coordinator"]
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class GoveeStudioBootstrapView(HomeAssistantView):
+    url = "/api/govee_studio/bootstrap"
+    name = "api:govee_studio:bootstrap"
+    requires_auth = True
+
+    async def get(self, request):
+        coord = _get_coordinator(request.app["hass"])
+        return self.json(
+            {
+                "devices": coord.data["devices"],
+                "presets": coord.data["presets"],
+                "animations": coord.data["animations"],
+                "warm_whites": WARM_WHITE_SWATCHES,
+                "playback": coord.playback,
+                "lan_status": {
+                    "available": coord.lan.available,
+                    "last_error": coord.lan.last_error,
+                },
+            }
+        )
+
+
+class GoveeStudioDevicesView(HomeAssistantView):
+    url = "/api/govee_studio/devices"
+    name = "api:govee_studio:devices"
+    requires_auth = True
+
+    async def get(self, request):
+        coord = _get_coordinator(request.app["hass"])
+        return self.json({"devices": coord.data["devices"]})
+
+    async def post(self, request):
+        coord = _get_coordinator(request.app["hass"])
+        body = await request.json()
+        try:
+            dev = await coord.async_add_device(body or {})
+        except ValueError as err:
+            return self.json({"error": str(err)}, status_code=400)
+        return self.json(dev, status_code=201)
+
+
+class GoveeStudioDeviceDetailView(HomeAssistantView):
+    url = "/api/govee_studio/devices/{device_id}"
+    name = "api:govee_studio:device_detail"
+    requires_auth = True
+
+    async def put(self, request, device_id: str):
+        coord = _get_coordinator(request.app["hass"])
+        body = await request.json()
+        try:
+            dev = await coord.async_update_device_state(device_id, body or {})
+        except KeyError:
+            return self.json({"error": "Device not found"}, status_code=404)
+        except ValueError as err:
+            return self.json({"error": str(err)}, status_code=400)
+        return self.json(dev)
+
+    async def delete(self, request, device_id: str):
+        coord = _get_coordinator(request.app["hass"])
+        before = len(coord.data["devices"])
+        coord.data["devices"] = [d for d in coord.data["devices"] if d["id"] != device_id]
+        if len(coord.data["devices"]) == before:
+            return self.json({"error": "Device not found"}, status_code=404)
+        await coord.async_save()
+        return self.json({"deleted": True})
+
+
+class GoveeStudioScanView(HomeAssistantView):
+    url = "/api/govee_studio/scan"
+    name = "api:govee_studio:scan"
+    requires_auth = True
+
+    async def post(self, request):
+        coord = _get_coordinator(request.app["hass"])
+        result = await coord.async_scan_lan()
+        return self.json({**result, "devices": coord.data["devices"]})
+
+
+class GoveeStudioPresetsView(HomeAssistantView):
+    url = "/api/govee_studio/presets"
+    name = "api:govee_studio:presets"
+    requires_auth = True
+
+    async def post(self, request):
+        coord = _get_coordinator(request.app["hass"])
+        body: dict[str, Any] = await request.json()
+        preset = {
+            "id": f"preset_{uuid.uuid4().hex[:6]}",
+            "name": str(body.get("name") or "Custom Preset").strip(),
+            "description": str(body.get("description") or "").strip(),
+            "category": body.get("category") or "static",
+            "layout_type": body.get("layout_type") or "ceiling_ring_main",
+            "ring_colors": body.get("ring_colors") or ["#FFB86C"] * 13,
+            "main_color": body.get("main_color") or "#FFB86C",
+            "ring_brightness": int(body.get("ring_brightness", 80)),
+            "main_brightness": int(body.get("main_brightness", 80)),
+            "is_favorite": bool(body.get("is_favorite", False)),
+            "created_at": _now_iso(),
+        }
+        coord.data["presets"].insert(0, preset)
+        await coord.async_save()
+        return self.json(preset, status_code=201)
+
+
+class GoveeStudioPresetApplyView(HomeAssistantView):
+    url = "/api/govee_studio/presets/{preset_id}/apply"
+    name = "api:govee_studio:preset_apply"
+    requires_auth = True
+
+    async def post(self, request, preset_id: str):
+        coord = _get_coordinator(request.app["hass"])
+        body = await request.json() if request.can_read_body else {}
+        try:
+            count = await coord.async_apply_preset(preset_id, (body or {}).get("device_ids"))
+        except KeyError:
+            return self.json({"error": "Preset not found"}, status_code=404)
+        return self.json({"applied": True, "count": count, "devices": coord.data["devices"]})
+
+
+class GoveeStudioPresetDeleteView(HomeAssistantView):
+    url = "/api/govee_studio/presets/{preset_id}"
+    name = "api:govee_studio:preset_delete"
+    requires_auth = True
+
+    async def delete(self, request, preset_id: str):
+        coord = _get_coordinator(request.app["hass"])
+        coord.data["presets"] = [p for p in coord.data["presets"] if p["id"] != preset_id]
+        await coord.async_save()
+        return self.json({"deleted": True})
+
+
+class GoveeStudioAnimationsView(HomeAssistantView):
+    url = "/api/govee_studio/animations"
+    name = "api:govee_studio:animations"
+    requires_auth = True
+
+    async def post(self, request):
+        coord = _get_coordinator(request.app["hass"])
+        body = await request.json()
+        anim = {
+            "id": body.get("id") or f"anim_{uuid.uuid4().hex[:6]}",
+            "name": str(body.get("name") or "Custom Animation").strip(),
+            "description": str(body.get("description") or "").strip(),
+            "duration_ms": max(500, int(body.get("duration_ms", 6000))),
+            "fps": max(1, min(20, int(body.get("fps", 8)))),
+            "loop": bool(body.get("loop", True)),
+            "interpolation": body.get("interpolation", "ease"),
+            "target_layout": body.get("target_layout", "ceiling_ring_main"),
+            "keyframes": body.get("keyframes") or [],
+            "created_at": _now_iso(),
+        }
+        existing_idx = next(
+            (i for i, a in enumerate(coord.data["animations"]) if a["id"] == anim["id"]), None
+        )
+        if existing_idx is not None:
+            coord.data["animations"][existing_idx] = anim
+        else:
+            coord.data["animations"].insert(0, anim)
+        await coord.async_save()
+        return self.json(anim)
+
+
+class GoveeStudioAnimationPlayView(HomeAssistantView):
+    url = "/api/govee_studio/animations/{animation_id}/play"
+    name = "api:govee_studio:animation_play"
+    requires_auth = True
+
+    async def post(self, request, animation_id: str):
+        coord = _get_coordinator(request.app["hass"])
+        body = await request.json() if request.can_read_body else {}
+        try:
+            pb = await coord.async_play_animation(animation_id, (body or {}).get("device_ids"))
+        except KeyError:
+            return self.json({"error": "Animation not found"}, status_code=404)
+        return self.json({"playback": pb})
+
+
+class GoveeStudioAnimationStopView(HomeAssistantView):
+    url = "/api/govee_studio/animations/stop"
+    name = "api:govee_studio:animation_stop"
+    requires_auth = True
+
+    async def post(self, request):
+        coord = _get_coordinator(request.app["hass"])
+        await coord.async_stop_animation()
+        return self.json({"stopped": True})
+
+
+def async_register_views(hass: HomeAssistant) -> None:
+    """Register all HTTP views under /api/govee_studio/."""
+    for view_cls in (
+        GoveeStudioBootstrapView,
+        GoveeStudioDevicesView,
+        GoveeStudioDeviceDetailView,
+        GoveeStudioScanView,
+        GoveeStudioPresetsView,
+        GoveeStudioPresetApplyView,
+        GoveeStudioPresetDeleteView,
+        GoveeStudioAnimationsView,
+        GoveeStudioAnimationPlayView,
+        GoveeStudioAnimationStopView,
+    ):
+        hass.http.register_view(view_cls)

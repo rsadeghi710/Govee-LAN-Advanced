@@ -1,0 +1,64 @@
+apply_preset:
+  name: Apply Preset
+  description: Apply a saved Govee Studio dual-zone or warm-white preset to one or more fixtures.
+  fields:
+    preset_id:
+      name: Preset ID or Name
+      required: true
+      example: "preset_cozy_sunset"
+      selector:
+        text:
+    device_ids:
+      name: Device IDs
+      description: Optional list of Govee Studio device IDs (defaults to all H60A1 fixtures).
+      required: false
+      example: '["h60a1_living", "h60a1_bedroom"]'
+      selector:
+        object:
+
+play_animation:
+  name: Play Animation
+  description: Start a timeline animation on one or more Govee fixtures over local LAN.
+  fields:
+    animation_id:
+      name: Animation ID or Name
+      required: true
+      example: "anim_sunset_chase"
+      selector:
+        text:
+    device_ids:
+      name: Device IDs
+      required: false
+      selector:
+        object:
+
+stop_animation:
+  name: Stop Animation
+  description: Stop any active Govee Studio timeline animation.
+
+set_segment_colors:
+  name: Set Segment Colors
+  description: Set individual outer-ring segment colors and main panel color independently.
+  fields:
+    device_id:
+      name: Device ID
+      required: true
+      example: "h60a1_living"
+      selector:
+        text:
+    segments:
+      name: Ring Segment Hex Colors
+      required: true
+      example: '["#FF6B35", "#FFA64D", "#FFB86C"]'
+      selector:
+        object:
+    main_color:
+      name: Main Light Panel Hex Color
+      required: false
+      example: "#FFB86C"
+      selector:
+        text:
+
+scan_lan:
+  name: Scan LAN
+  description: Send a UDP multicast discovery probe (239.255.255.250:4001) to find LAN-enabled Govee fixtures.

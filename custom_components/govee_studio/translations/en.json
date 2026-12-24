@@ -1,0 +1,17 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up Govee Studio",
+        "description": "Adds the Govee Studio sidebar panel, local LAN UDP controller (ports 4001-4003), presets, timeline animations, and native light entities for your H60A1 and other Govee fixtures.",
+        "data": {
+          "default_fps": "Default animation frame rate (FPS)",
+          "auto_scan": "Automatically scan local LAN on startup"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "Govee Studio is already configured."
+    }
+  }
+}

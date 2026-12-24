@@ -1,0 +1,249 @@
+"""Persistent Home Assistant storage for Govee Studio devices, presets, and animations."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.storage import Store
+
+from .const import (
+    DEFAULT_AURORA_RING,
+    DEFAULT_OCEAN_RING,
+    DEFAULT_SUNSET_RING,
+    STORAGE_KEY,
+    STORAGE_VERSION,
+)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def default_store_data() -> dict[str, Any]:
+    """Return initial seeded presets and animations (devices populate via Scan LAN or manual add)."""
+    warm_ring = ["#FFB86C"] * 13
+    return {
+        "devices": [
+            {
+                "id": "h60a1_living",
+                "name": "Living Room H60A1",
+                "sku": "H60A1",
+                "room": "Living Room",
+                "ip": "192.168.1.41",
+                "port": 4003,
+                "layout_type": "ceiling_ring_main",
+                "segment_count": 13,
+                "lan_enabled": False,
+                "protocol_mode": "ptReal",
+                "power": True,
+                "brightness": 85,
+                "ring_brightness": 85,
+                "main_brightness": 90,
+                "segments": list(DEFAULT_SUNSET_RING),
+                "main_color": "#FFB86C",
+                "active_preset_id": "preset_cozy_sunset",
+                "active_animation_id": None,
+                "online": True,
+                "last_seen": _now_iso(),
+            },
+            {
+                "id": "h60a1_bedroom",
+                "name": "Bedroom H60A1",
+                "sku": "H60A1",
+                "room": "Bedroom",
+                "ip": "192.168.1.42",
+                "port": 4003,
+                "layout_type": "ceiling_ring_main",
+                "segment_count": 13,
+                "lan_enabled": False,
+                "protocol_mode": "ptReal",
+                "power": True,
+                "brightness": 70,
+                "ring_brightness": 65,
+                "main_brightness": 75,
+                "segments": list(warm_ring),
+                "main_color": "#FFA64D",
+                "active_preset_id": "preset_warm_2700",
+                "active_animation_id": None,
+                "online": True,
+                "last_seen": _now_iso(),
+            },
+        ],
+        "presets": [
+            {
+                "id": "preset_warm_2700",
+                "name": "2700K Standard Warm",
+                "description": "Calibrated RGB warm white matching a classic incandescent ceiling bulb.",
+                "category": "warm_white",
+                "layout_type": "ceiling_ring_main",
+                "ring_colors": list(warm_ring),
+                "main_color": "#FFB86C",
+                "ring_brightness": 75,
+                "main_brightness": 90,
+                "is_favorite": True,
+                "created_at": _now_iso(),
+            },
+            {
+                "id": "preset_warm_3000",
+                "name": "3000K Evening Neutral",
+                "description": "Clean warm-neutral illumination for living spaces.",
+                "category": "warm_white",
+                "layout_type": "ceiling_ring_main",
+                "ring_colors": ["#FFC98B"] * 13,
+                "main_color": "#FFC98B",
+                "ring_brightness": 80,
+                "main_brightness": 95,
+                "is_favorite": False,
+                "created_at": _now_iso(),
+            },
+            {
+                "id": "preset_cozy_sunset",
+                "name": "Sunset Ring + Warm Main",
+                "description": "Amber-coral outer halo with a natural 2700K main panel.",
+                "category": "static",
+                "layout_type": "ceiling_ring_main",
+                "ring_colors": list(DEFAULT_SUNSET_RING),
+                "main_color": "#FFB86C",
+                "ring_brightness": 85,
+                "main_brightness": 90,
+                "is_favorite": True,
+                "created_at": _now_iso(),
+            },
+            {
+                "id": "preset_nordic_sky",
+                "name": "Nordic Sky Ring",
+                "description": "Cool blue-cyan ring paired with neutral 4000K center panel.",
+                "category": "static",
+                "layout_type": "ceiling_ring_main",
+                "ring_colors": list(DEFAULT_OCEAN_RING),
+                "main_color": "#FFECD2",
+                "ring_brightness": 70,
+                "main_brightness": 85,
+                "is_favorite": False,
+                "created_at": _now_iso(),
+            },
+            {
+                "id": "preset_cinema_dim",
+                "name": "Cinema Halo",
+                "description": "Subtle indigo outer ring with ultra-low warm main glow.",
+                "category": "static",
+                "layout_type": "ceiling_ring_main",
+                "ring_colors": ["#1D4ED8", "#312E81", "#4338CA"] * 4 + ["#1D4ED8"],
+                "main_color": "#FF9338",
+                "ring_brightness": 35,
+                "main_brightness": 10,
+                "is_favorite": True,
+                "created_at": _now_iso(),
+            },
+        ],
+        "animations": [
+            {
+                "id": "anim_sunset_chase",
+                "name": "Sunset Ring Chase",
+                "description": "Amber-coral wave orbiting the outer H60A1 ring while center holds 2700K.",
+                "duration_ms": 8000,
+                "fps": 8,
+                "loop": True,
+                "interpolation": "wave",
+                "target_layout": "ceiling_ring_main",
+                "keyframes": [
+                    {
+                        "id": "kf_sc_1",
+                        "time_ms": 0,
+                        "ring_colors": list(DEFAULT_SUNSET_RING),
+                        "main_color": "#FFB86C",
+                        "ring_brightness": 85,
+                        "main_brightness": 80,
+                    },
+                    {
+                        "id": "kf_sc_2",
+                        "time_ms": 4000,
+                        "ring_colors": list(DEFAULT_SUNSET_RING[6:] + DEFAULT_SUNSET_RING[:6]),
+                        "main_color": "#FFA64D",
+                        "ring_brightness": 90,
+                        "main_brightness": 75,
+                    },
+                ],
+                "created_at": _now_iso(),
+            },
+            {
+                "id": "anim_aurora_drift",
+                "name": "Aurora Drift",
+                "description": "Emerald, cyan, and violet tones gliding around the outer ring.",
+                "duration_ms": 10000,
+                "fps": 8,
+                "loop": True,
+                "interpolation": "ease",
+                "target_layout": "ceiling_ring_main",
+                "keyframes": [
+                    {
+                        "id": "kf_ad_1",
+                        "time_ms": 0,
+                        "ring_colors": list(DEFAULT_AURORA_RING),
+                        "main_color": "#FFDDB0",
+                        "ring_brightness": 80,
+                        "main_brightness": 55,
+                    },
+                    {
+                        "id": "kf_ad_2",
+                        "time_ms": 5000,
+                        "ring_colors": list(DEFAULT_AURORA_RING[5:] + DEFAULT_AURORA_RING[:5]),
+                        "main_color": "#FFECD2",
+                        "ring_brightness": 88,
+                        "main_brightness": 50,
+                    },
+                ],
+                "created_at": _now_iso(),
+            },
+            {
+                "id": "anim_warm_breathe",
+                "name": "Cozy Warm Breathing",
+                "description": "Gentle pulse between 2200K candlelight and 2700K warm white.",
+                "duration_ms": 6000,
+                "fps": 6,
+                "loop": True,
+                "interpolation": "ease",
+                "target_layout": "ceiling_ring_main",
+                "keyframes": [
+                    {
+                        "id": "kf_wb_1",
+                        "time_ms": 0,
+                        "ring_colors": ["#FF9338"] * 13,
+                        "main_color": "#FFA64D",
+                        "ring_brightness": 38,
+                        "main_brightness": 45,
+                    },
+                    {
+                        "id": "kf_wb_2",
+                        "time_ms": 3000,
+                        "ring_colors": ["#FFC98B"] * 13,
+                        "main_color": "#FFB86C",
+                        "ring_brightness": 82,
+                        "main_brightness": 85,
+                    },
+                ],
+                "created_at": _now_iso(),
+            },
+        ],
+    }
+
+
+class GoveeStudioStore:
+    """Thin wrapper around Home Assistant's Store helper."""
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, STORAGE_KEY)
+
+    async def async_load(self) -> dict[str, Any]:
+        """Load existing store data or initialize defaults."""
+        data = await self._store.async_load()
+        if not isinstance(data, dict) or "devices" not in data:
+            data = default_store_data()
+            await self._store.async_save(data)
+        return data
+
+    async def async_save(self, data: dict[str, Any]) -> None:
+        """Persist current store state."""
+        await self._store.async_save(data)
