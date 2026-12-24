@@ -1,4 +1,4 @@
-"""Config flow and Options flow for adding/managing Govee Studio lights natively in HA."""
+"""Config flow and Options flow for adding/managing Govee Studio lights and Official API key in HA."""
 
 from __future__ import annotations
 
@@ -7,8 +7,10 @@ from typing import Any
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
+from homeassistant.helpers import selector
 
 from .const import DEFAULT_FPS, DOMAIN, NAME
+from .govee_cloud import GoveeCloudError
 
 
 class GoveeStudioConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -21,7 +23,7 @@ class GoveeStudioConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if DOMAIN in self.hass.data and "coordinator" in self.hass.data[DOMAIN]:
             return self.async_show_menu(
                 step_id="manage",
-                menu_options=["add_device", "scan_lan"],
+                menu_options=["set_cloud_key", "add_device", "scan_lan"],
             )
 
         await self.async_set_unique_id(DOMAIN)
@@ -45,6 +47,29 @@ class GoveeStudioConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             }
         )
         return self.async_show_form(step_id="user", data_schema=schema)
+
+    async def async_step_set_cloud_key(self, user_input: dict[str, Any] | None = None):
+        """Connect Official Govee Developer Platform API key and sync devices + scenes."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            coord = self.hass.data[DOMAIN]["coordinator"]
+            try:
+                await coord.async_set_cloud_api_key(str(user_input.get("api_key") or ""))
+                return self.async_abort(reason="cloud_connected")
+            except GoveeCloudError as err:
+                if "401" in str(err) or "valid Govee API key" in str(err):
+                    errors["api_key"] = "invalid_api_key"
+                else:
+                    errors["base"] = "cloud_error"
+
+        schema = vol.Schema(
+            {
+                vol.Required("api_key"): selector.TextSelector(
+                    selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+                ),
+            }
+        )
+        return self.async_show_form(step_id="set_cloud_key", data_schema=schema, errors=errors)
 
     async def async_step_add_device(self, user_input: dict[str, Any] | None = None):
         """Add a real Govee light right from HA's native Add Device flow."""
@@ -87,8 +112,8 @@ class GoveeStudioConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 vol.Optional("protocol_mode", default="standard"): vol.In(
                     {
                         "standard": "Standard LAN (JSON — Power/Bright/Color)",
-                        "ptReal": "ptReal (Experimental Segments)",
-                        "razer": "Razer Stream (UDP)",
+                        "ptReal": "ptReal (Experimental Local)",
+                        "razer": "Razer Stream (Experimental Local)",
                     }
                 ),
                 vol.Optional("lan_enabled", default=True): bool,
@@ -110,7 +135,7 @@ class GoveeStudioConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class GoveeStudioOptionsFlow(config_entries.OptionsFlow):
-    """Native HA UI to scan LAN, add lights manually, remove lights, or update settings."""
+    """Native HA UI to configure Govee API key, scan LAN, add/remove lights, or update settings."""
 
     def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
         self._entry = config_entry
@@ -121,8 +146,29 @@ class GoveeStudioOptionsFlow(config_entries.OptionsFlow):
     async def async_step_init(self, user_input: dict[str, Any] | None = None):
         return self.async_show_menu(
             step_id="init",
-            menu_options=["add_device", "scan_lan", "remove_device", "settings"],
+            menu_options=["set_cloud_key", "add_device", "scan_lan", "remove_device", "settings"],
         )
+
+    async def async_step_set_cloud_key(self, user_input: dict[str, Any] | None = None):
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            try:
+                await self._coord().async_set_cloud_api_key(str(user_input.get("api_key") or ""))
+                return self.async_create_entry(title="", data=dict(self._entry.options))
+            except GoveeCloudError as err:
+                if "401" in str(err) or "valid Govee API key" in str(err):
+                    errors["api_key"] = "invalid_api_key"
+                else:
+                    errors["base"] = "cloud_error"
+
+        schema = vol.Schema(
+            {
+                vol.Required("api_key"): selector.TextSelector(
+                    selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+                ),
+            }
+        )
+        return self.async_show_form(step_id="set_cloud_key", data_schema=schema, errors=errors)
 
     async def async_step_add_device(self, user_input: dict[str, Any] | None = None):
         errors: dict[str, str] = {}
@@ -163,8 +209,8 @@ class GoveeStudioOptionsFlow(config_entries.OptionsFlow):
                 vol.Optional("protocol_mode", default="standard"): vol.In(
                     {
                         "standard": "Standard LAN (JSON — Power/Bright/Color)",
-                        "ptReal": "ptReal (Experimental Segments)",
-                        "razer": "Razer Stream (UDP)",
+                        "ptReal": "ptReal (Experimental Local)",
+                        "razer": "Razer Stream (Experimental Local)",
                     }
                 ),
                 vol.Optional("lan_enabled", default=True): bool,
@@ -186,7 +232,7 @@ class GoveeStudioOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             await coord.async_delete_device(user_input["device_id"])
             return self.async_create_entry(title="", data=dict(self._entry.options))
-        choices = {d["id"]: f"{d['name']} ({d['ip']})" for d in devices}
+        choices = {d["id"]: f"{d['name']} ({d.get('ip') or d.get('sku')})" for d in devices}
         return self.async_show_form(
             step_id="remove_device",
             data_schema=vol.Schema({vol.Required("device_id"): vol.In(choices)}),

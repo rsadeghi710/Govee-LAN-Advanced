@@ -1,4 +1,4 @@
-/* Govee Studio — Native Home Assistant Custom Sidebar Panel (v1.4.0) */
+/* Govee Studio — Native Home Assistant Custom Sidebar Panel (v2.0.0) */
 
 const WARM_WHITES = [
   { k: '2.2k', name: 'Candlelight', hex: '#FF9338' },
@@ -78,6 +78,9 @@ class GoveeStudioPanel extends HTMLElement {
     this._animations = [];
     this._playback = null;
     this._lanStatus = {};
+    this._cloud = {};
+    this._cloudBusy = false;
+    this._sceneFilter = 'all';
     this._activeId = '';
     this._syncBoth = false;
     this._selectedSegs = Array.from({ length: 13 }, (_, i) => i);
@@ -123,6 +126,7 @@ class GoveeStudioPanel extends HTMLElement {
       this._animations = res.animations || [];
       this._playback = res.playback || null;
       this._lanStatus = res.lan_status || {};
+      this._cloud = res.cloud || {};
       this._activeId = this._devices[0]?.id || '';
       const first = this._devices[0];
       if (first) {
@@ -167,6 +171,7 @@ class GoveeStudioPanel extends HTMLElement {
         try {
           const res = await this._api('PUT', `devices/${id}`, merged);
           if (res?.lan_status) this._lanStatus = res.lan_status;
+          if (res?.cloud) this._cloud = res.cloud;
         } catch (err) {
           this._notify(`Update failed: ${err?.message || err}`);
         }
@@ -274,13 +279,47 @@ class GoveeStudioPanel extends HTMLElement {
       .slider-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 14px; }
       @media (max-width: 600px) { .slider-row { grid-template-columns: 1fr; } }
       input[type="range"] { width: 100%; accent-color: #03a9f4; }
-      input[type="text"], input[type="number"], select {
+      input[type="text"], input[type="password"], input[type="number"], select {
         width: 100%; padding: 7px 10px; border-radius: 8px;
         border: 1px solid var(--divider-color, #334155);
         background: var(--secondary-background-color, #0f172a);
         color: var(--primary-text-color, #f1f5f9);
         font-size: 12px;
       }
+      .ok-banner {
+        background: rgba(16, 185, 129, 0.12);
+        border: 1px solid rgba(16, 185, 129, 0.35);
+        color: #6ee7b7;
+        border-radius: 10px;
+        padding: 10px 12px;
+        font-size: 12px;
+      }
+      .scene-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+        gap: 8px;
+        max-height: 280px;
+        overflow-y: auto;
+        margin-top: 10px;
+      }
+      .scene-btn {
+        display: flex; flex-direction: column; align-items: flex-start; gap: 3px;
+        border: 1px solid var(--divider-color, #334155);
+        background: rgba(15, 23, 42, 0.35);
+        color: var(--primary-text-color, #f1f5f9);
+        padding: 8px 10px;
+        border-radius: 8px;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        text-align: left;
+      }
+      .scene-btn.active {
+        border-color: #03a9f4;
+        background: rgba(3, 169, 244, 0.18);
+        color: #38bdf8;
+      }
+      .scene-kind { font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--secondary-text-color, #94a3b8); }
       .preset-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
       .dev-list { display: flex; flex-direction: column; gap: 10px; }
       .dev-row {
@@ -306,12 +345,12 @@ class GoveeStudioPanel extends HTMLElement {
     return `
       <div class="card" style="text-align:center;padding:34px 20px">
         <div style="font-size:17px;font-weight:700;margin-bottom:8px">No Govee lights added yet</div>
-        <p class="muted" style="max-width:440px;margin:0 auto 18px;line-height:1.5">
-          Make sure <strong>LAN Control</strong> is switched ON inside the Govee Home app for each light, then scan your network or enter your light's IP address manually.
+        <p class="muted" style="max-width:480px;margin:0 auto 18px;line-height:1.5">
+          Connect your free <strong>Govee Platform API Key</strong> above to auto-import all your lights, real names, 13 outer ring segments, and Govee Home app scenes — or add a light by IP for local LAN control.
         </p>
         <div class="row" style="justify-content:center">
-          <button class="btn primary" id="empty-scan">${this._scanning ? 'Scanning...' : 'Scan Local LAN'}</button>
-          <button class="btn" id="empty-add">Add Device Manually</button>
+          <button class="btn primary" id="empty-add">Add Device by IP</button>
+          <button class="btn" id="empty-scan">${this._scanning ? 'Scanning...' : 'Scan Local LAN'}</button>
         </div>
       </div>`;
   }
@@ -353,16 +392,25 @@ class GoveeStudioPanel extends HTMLElement {
       ).join('')}</div>`;
     }
 
+    const isCloudMode = dev.protocol_mode === 'cloud';
+    const isHybridMode = dev.protocol_mode === 'hybrid';
+    const modeLabel = isHybridMode
+      ? `Hybrid (Cloud + LAN ${dev.ip || 'no IP'})`
+      : isCloudMode
+      ? 'Official Cloud API'
+      : dev.protocol_mode === 'standard'
+      ? `Standard LAN ${dev.ip || ''}`
+      : `${dev.protocol_mode} (exp. LAN)`;
+    const scenes = Array.isArray(dev.cloud_scenes) ? dev.cloud_scenes : [];
+    const filteredScenes = this._sceneFilter === 'all'
+      ? scenes
+      : scenes.filter((s) => (s.kind || 'scene') === this._sceneFilter);
+
     return `
-      ${!dev.lan_enabled ? `
+      ${!isCloudMode && !isHybridMode && !dev.lan_enabled ? `
         <div class="warn row between">
           <span><strong>LAN Control is switched OFF</strong> for ${esc(dev.name)} — changes won't be sent to ${esc(dev.ip)}.</span>
           <button class="btn warnbtn" id="enable-lan-now">Turn LAN On</button>
-        </div>` : ''}
-      ${isDual && dev.lan_enabled && dev.protocol_mode !== 'razer' ? `
-        <div class="warn row between">
-          <span><strong>Enable Dual-Zone (Razer) Mode</strong> to spin the rainbow outer ring independently while keeping the middle panel off or warm white.</span>
-          <button class="btn warnbtn" id="switch-razer-now">Switch to Dual-Zone</button>
         </div>` : ''}
       <div class="row between" style="margin-bottom:12px">
         <div class="row">
@@ -379,7 +427,7 @@ class GoveeStudioPanel extends HTMLElement {
           <div class="row between">
             <div>
               <div style="font-size:16px;font-weight:600">${esc(dev.name)}</div>
-              <div class="muted mono">${esc(dev.sku)} · ${esc(dev.ip)}:${dev.port} · ${dev.protocol_mode === 'razer' ? 'Dual-Zone Razer' : esc(dev.protocol_mode)} · ${dev.lan_enabled ? 'LAN On' : 'LAN Off'}</div>
+              <div class="muted mono">${esc(dev.sku)} · ${esc(modeLabel)} · ${count} segs</div>
             </div>
             <div class="row">
               <button class="btn" data-test-dev="${esc(dev.id)}">Test</button>
@@ -431,8 +479,8 @@ class GoveeStudioPanel extends HTMLElement {
           <div class="ww-grid">
             ${WARM_WHITES.map((w) => `<button class="ww" data-ww="${w.hex}" title="${w.name}"><span class="ww-chip" style="background:${w.hex}"></span><span class="mono">${w.k}</span></button>`).join('')}
           </div>
-          ${isDual && dev.protocol_mode === 'razer' ? `<div class="muted" style="margin-top:10px;line-height:1.45">Dual-Zone active — change the <strong>Main Panel</strong> color or turn it <strong>Off</strong> anytime while the ring spins.</div>` : ''}
-          ${isDual && dev.protocol_mode === 'standard' ? `<div class="muted" style="margin-top:10px;line-height:1.45">Standard LAN only sends one color to the whole fixture. Switch to <strong>Dual-Zone (Razer)</strong> above for independent ring & middle control.</div>` : ''}
+          ${isDual && (isCloudMode || isHybridMode) ? `<div class="muted" style="margin-top:10px;line-height:1.45">Official Govee API active — Ring segments use <span class="mono">segmentedColorRgb</span> / <span class="mono">segmentedBrightness</span> independently.</div>` : ''}
+          ${isDual && dev.protocol_mode === 'standard' ? `<div class="muted" style="margin-top:10px;line-height:1.45">Standard local LAN controls the whole fixture only. Connect your free <strong>Govee API key</strong> in the Devices tab for independent 13-segment ring control and Govee app scenes.</div>` : ''}
           <div class="muted" style="margin-top:16px;font-weight:600">Quick Presets</div>
           <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
             ${this._presets.slice(0, 6).map((p) => `
@@ -442,6 +490,32 @@ class GoveeStudioPanel extends HTMLElement {
               </button>`).join('')}
           </div>
         </div>
+      </div>
+
+      <div class="card" style="margin-top:16px">
+        <div class="row between">
+          <div>
+            <div style="font-size:15px;font-weight:600">Govee App Scenes, DIY & Snapshots</div>
+            <div class="muted">${scenes.length ? `${scenes.length} official effect(s) synced for ${esc(dev.name)}` : 'Connect your Govee Platform API key in Devices to load your exact Govee Home app dynamic scenes & DIY animations.'}</div>
+          </div>
+          ${scenes.length ? `
+          <div class="row">
+            <button class="btn ${this._sceneFilter === 'all' ? 'active' : ''}" data-sfilter="all">All (${scenes.length})</button>
+            <button class="btn ${this._sceneFilter === 'scene' ? 'active' : ''}" data-sfilter="scene">Scenes (${scenes.filter((s) => (s.kind || 'scene') === 'scene').length})</button>
+            <button class="btn ${this._sceneFilter === 'diy' ? 'active' : ''}" data-sfilter="diy">DIY (${scenes.filter((s) => s.kind === 'diy').length})</button>
+            <button class="btn ${this._sceneFilter === 'snapshot' ? 'active' : ''}" data-sfilter="snapshot">Snapshots (${scenes.filter((s) => s.kind === 'snapshot').length})</button>
+          </div>` : `<button class="btn primary" id="go-devices-cloud">Set API Key</button>`}
+        </div>
+        ${filteredScenes.length ? `
+        <div class="scene-grid">
+          ${filteredScenes.map((s) => {
+            const active = dev.active_cloud_scene && dev.active_cloud_scene === s.name;
+            return `<button class="scene-btn ${active ? 'active' : ''}" data-apply-scene="${esc(s.name)}">
+              <span class="scene-kind">${esc(s.kind || 'scene')}</span>
+              <span>${esc(s.name)}</span>
+            </button>`;
+          }).join('')}
+        </div>` : ''}
       </div>`;
   }
 
@@ -519,14 +593,45 @@ class GoveeStudioPanel extends HTMLElement {
 
   _renderDevices() {
     const ls = this._lanStatus || {};
+    const cl = this._cloud || {};
+    const cloudReady = Boolean(cl.configured);
     return `
+      <div class="card" style="margin-bottom:14px">
+        <div class="row between" style="margin-bottom:8px">
+          <div>
+            <div style="font-size:15px;font-weight:700">Govee Platform API (Official)</div>
+            <div class="muted">Enables official 13-segment ring control, real device names, and Govee Home app Scenes, DIYs & Snapshots — works across VLANs.</div>
+          </div>
+          ${cloudReady ? `
+          <div class="row">
+            <button class="btn primary" id="cloud-sync-btn" ${this._cloudBusy ? 'disabled' : ''}>${this._cloudBusy ? 'Syncing...' : 'Sync Scenes Now'}</button>
+            <button class="btn danger" id="cloud-disconnect-btn" ${this._cloudBusy ? 'disabled' : ''}>Disconnect</button>
+          </div>` : ''}
+        </div>
+        ${cl.last_error ? `<div class="warn" style="margin-bottom:10px">${esc(cl.last_error)}</div>` : ''}
+        ${cloudReady ? `
+          <div class="ok-banner row between">
+            <span>Connected · <strong>${cl.device_count || 0}</strong> device(s) · <strong>${cl.scene_count || 0}</strong> scene(s)/DIY(s) synced${cl.last_sync ? ` · Last sync ${esc(new Date(cl.last_sync).toLocaleTimeString())}` : ''}</span>
+            <span class="muted mono">API key stored server-side</span>
+          </div>
+        ` : `
+          <div class="row" style="align-items:stretch">
+            <input type="password" id="govee-api-key" autocomplete="off" placeholder="Paste your Govee API key..." style="flex:1;min-width:200px"/>
+            <button class="btn primary" id="cloud-connect-btn" ${this._cloudBusy ? 'disabled' : ''}>${this._cloudBusy ? 'Connecting...' : 'Connect & Sync'}</button>
+          </div>
+          <div class="muted" style="margin-top:8px">
+            Get a free key in the Govee Home app: <strong>Profile → Settings (or About Us) → Apply for API Key</strong>. Your key is sent only to Home Assistant over your signed-in session and is never shown back here.
+          </div>
+        `}
+      </div>
+
       <div class="row between" style="margin-bottom:12px">
         <div class="muted mono">
-          Port 4002: ${ls.listen_bound ? 'Listening' : 'Busy/Blocked'} · Sent: ${ls.packets_sent || 0}${ls.last_cmd ? ` (${esc(ls.last_cmd)})` : ''}${ls.last_sent_to ? ` → ${esc(ls.last_sent_to)}` : ''}
+          Local LAN Port 4002: ${ls.listen_bound ? 'Listening' : 'Busy/Blocked'} · Sent: ${ls.packets_sent || 0}${ls.last_cmd ? ` (${esc(ls.last_cmd)})` : ''}${ls.last_sent_to ? ` → ${esc(ls.last_sent_to)}` : ''}
         </div>
         <div class="row">
           <button class="btn" id="scan-lan" ${this._scanning ? 'disabled' : ''}>${this._scanning ? 'Scanning...' : 'Scan LAN'}</button>
-          <button class="btn primary" id="toggle-add-dev">Add Device</button>
+          <button class="btn primary" id="toggle-add-dev">Add Device by IP</button>
         </div>
       </div>
 
@@ -549,9 +654,9 @@ class GoveeStudioPanel extends HTMLElement {
             </label>
             <label><span class="muted">Protocol</span>
               <select id="nd-proto">
-                <option value="razer" selected>Razer / DreamView (Dual-Zone Ring + Main)</option>
-                <option value="standard">Standard JSON (Single Color)</option>
-                <option value="ptReal">ptReal (Experimental Segments)</option>
+                <option value="standard" selected>Standard JSON (Local Whole Light)</option>
+                <option value="ptReal">ptReal (Experimental Local)</option>
+                <option value="razer">Razer Stream (Experimental Local)</option>
               </select>
             </label>
           </div>
@@ -565,6 +670,8 @@ class GoveeStudioPanel extends HTMLElement {
         <div class="dev-list">
           ${this._devices.map((d) => {
             const editing = this._editingDevId === d.id;
+            const hasCloud = Boolean(d.cloud_device_id);
+            const hasIp = Boolean(d.ip);
             return `
               <div class="dev-row">
                 <div class="row between">
@@ -572,27 +679,31 @@ class GoveeStudioPanel extends HTMLElement {
                     ${thumbSvg(d.segments, d.main_power === false ? '#1e293b' : d.main_color, 36)}
                     <div>
                       <div style="font-weight:600;font-size:14px">${esc(d.name)}</div>
-                      <div class="muted mono">${esc(d.sku)} · ${esc(d.ip)}:${d.port} · ${d.segment_count} segs</div>
+                      <div class="muted mono">${esc(d.sku)} · ${hasIp ? `${esc(d.ip)}:${d.port}` : 'Cloud Only'} · ${d.segment_count} segs${hasCloud ? ` · ${(d.cloud_scenes || []).length} scenes` : ''}</div>
                     </div>
                   </div>
                   <div class="row">
                     <button class="btn" data-test-dev="${esc(d.id)}">Test</button>
-                    <button class="btn ${d.lan_enabled ? 'active' : 'warnbtn'}" data-lan="${esc(d.id)}">${d.lan_enabled ? 'LAN On' : 'LAN Off'}</button>
+                    ${hasIp ? `<button class="btn ${d.lan_enabled ? 'active' : 'warnbtn'}" data-lan="${esc(d.id)}">${d.lan_enabled ? 'LAN On' : 'LAN Off'}</button>` : ''}
                     <button class="btn" data-edit-dev="${esc(d.id)}">${editing ? 'Close' : 'Edit'}</button>
                   </div>
                 </div>
                 <div class="row between">
                   <select data-proto="${esc(d.id)}" style="width:auto">
-                    <option value="razer" ${d.protocol_mode === 'razer' ? 'selected' : ''}>Dual-Zone Razer / DreamView (Recommended)</option>
-                    <option value="standard" ${d.protocol_mode === 'standard' ? 'selected' : ''}>Standard JSON (Single Color)</option>
-                    <option value="ptReal" ${d.protocol_mode === 'ptReal' ? 'selected' : ''}>ptReal (Experimental Segments)</option>
+                    ${hasCloud ? `
+                      <option value="hybrid" ${d.protocol_mode === 'hybrid' ? 'selected' : ''}>Hybrid (Official Cloud Segments + Local LAN)</option>
+                      <option value="cloud" ${d.protocol_mode === 'cloud' ? 'selected' : ''}>Official Cloud API (All Controls)</option>
+                    ` : ''}
+                    <option value="standard" ${d.protocol_mode === 'standard' ? 'selected' : ''}>Standard JSON (Local Whole Light)</option>
+                    <option value="ptReal" ${d.protocol_mode === 'ptReal' ? 'selected' : ''}>ptReal (Experimental Local)</option>
+                    <option value="razer" ${d.protocol_mode === 'razer' ? 'selected' : ''}>Razer Stream (Experimental Local)</option>
                   </select>
                   <button class="btn danger" data-del-dev="${esc(d.id)}">Remove</button>
                 </div>
                 ${editing ? `
                   <div class="edit-grid" style="padding-top:10px;border-top:1px solid var(--divider-color,#2b3548)">
                     <label><span class="muted">Name</span><input type="text" data-ed-name="${esc(d.id)}" value="${esc(d.name)}"/></label>
-                    <label><span class="muted">IP Address</span><input type="text" data-ed-ip="${esc(d.id)}" value="${esc(d.ip)}"/></label>
+                    <label><span class="muted">IP Address (optional for Cloud)</span><input type="text" data-ed-ip="${esc(d.id)}" value="${esc(d.ip || '')}"/></label>
                     <label><span class="muted">SKU</span><input type="text" data-ed-sku="${esc(d.id)}" value="${esc(d.sku)}"/></label>
                     <label><span class="muted">Segments</span><input type="number" min="1" max="40" data-ed-segs="${esc(d.id)}" value="${d.segment_count}"/></label>
                     <label><span class="muted">Main Zone Order</span>
@@ -681,13 +792,31 @@ class GoveeStudioPanel extends HTMLElement {
       const d = this._activeDevice();
       if (d) this._pushState([d.id], { lan_enabled: true });
     });
-    sr.querySelector('#switch-razer-now')?.addEventListener('click', () => {
-      const d = this._activeDevice();
-      if (d) {
-        this._pushState([d.id], { protocol_mode: 'razer', lan_enabled: true });
-        this._notify('Switched to Dual-Zone Razer mode — Ring & Main are now independent!');
-      }
+    sr.querySelector('#go-devices-cloud')?.addEventListener('click', () => {
+      this._tab = 'devices';
+      this._render();
     });
+    sr.querySelectorAll('[data-sfilter]').forEach((el) =>
+      el.addEventListener('click', () => {
+        this._sceneFilter = el.dataset.sfilter;
+        this._render();
+      })
+    );
+    sr.querySelectorAll('[data-apply-scene]').forEach((el) =>
+      el.addEventListener('click', async () => {
+        const d = this._activeDevice();
+        if (!d) return;
+        const name = el.dataset.applyScene;
+        try {
+          const res = await this._api('POST', `devices/${d.id}/scene`, { name });
+          if (res?.device) Object.assign(d, res.device);
+          if (res?.cloud) this._cloud = res.cloud;
+          this._notify(`Activated "${name}"`);
+        } catch (err) {
+          this._notify(`Scene failed: ${err?.message || err}`);
+        }
+      })
+    );
 
     sr.querySelectorAll('[data-pick-dev]').forEach((el) =>
       el.addEventListener('click', () => {
@@ -733,13 +862,13 @@ class GoveeStudioPanel extends HTMLElement {
       const anim = this._animations.find((a) => a.id === 'anim_rainbow_spin') || this._animations[0];
       if (!anim) return;
       try {
-        if (d.protocol_mode !== 'razer') {
-          await this._api('PUT', `devices/${d.id}`, { protocol_mode: 'razer', lan_enabled: true });
-          d.protocol_mode = 'razer';
-        }
         const res = await this._api('POST', `animations/${anim.id}/play`, { device_ids: this._targetIds() });
         this._playback = res.playback;
-        this._notify(`Spinning "${anim.name}" — middle panel stays independent!`);
+        this._notify(
+          d.protocol_mode === 'cloud' || d.protocol_mode === 'hybrid'
+            ? `Playing "${anim.name}" (rate-limited for official Cloud API). For smoother motion, use a Govee App Scene below.`
+            : `Playing "${anim.name}"`
+        );
       } catch (err) {
         this._notify(`Failed: ${err?.message || err}`);
       }
@@ -754,11 +883,12 @@ class GoveeStudioPanel extends HTMLElement {
         try {
           const res = await this._api('POST', `devices/${el.dataset.testDev}/test`, {});
           if (res?.lan_status) this._lanStatus = res.lan_status;
+          if (res?.cloud) this._cloud = res.cloud;
           this._notify(
-            res.sent
-              ? res.mode === 'razer'
-                ? `Sent Dual-Zone test to ${res.target} — ring should show rainbow with middle OFF.`
-                : `Sent test UDP command to ${res.target} — light should flash sky blue.`
+            res.mode === 'cloud'
+              ? 'Sent official Cloud API ring test (pink & cyan alternating segments).'
+              : res.sent
+              ? `Sent test UDP command to ${res.target}.`
               : `Test failed: ${res.error || 'socket unavailable'}`
           );
         } catch (err) {
@@ -967,6 +1097,61 @@ class GoveeStudioPanel extends HTMLElement {
       this._notify('Stopped animation');
     });
 
+    // Cloud API events
+    sr.querySelector('#cloud-connect-btn')?.addEventListener('click', async () => {
+      const inp = sr.querySelector('#govee-api-key');
+      const apiKey = (inp?.value || '').trim();
+      if (!apiKey) {
+        this._notify('Please paste your Govee API key first.');
+        return;
+      }
+      this._cloudBusy = true;
+      this._render();
+      try {
+        const res = await this._api('POST', 'cloud', { api_key: apiKey });
+        if (inp) inp.value = '';
+        this._devices = res.devices || this._devices;
+        this._cloud = res.cloud || this._cloud;
+        if (!this._activeId && this._devices[0]) this._activeId = this._devices[0].id;
+        this._notify(`Connected! Synced ${res.added + res.updated} device(s) & ${res.scenes_total || 0} scene(s).`);
+      } catch (err) {
+        this._notify(`Cloud API error: ${err?.message || err}`);
+      } finally {
+        this._cloudBusy = false;
+        this._render();
+      }
+    });
+    sr.querySelector('#cloud-sync-btn')?.addEventListener('click', async () => {
+      this._cloudBusy = true;
+      this._render();
+      try {
+        const res = await this._api('POST', 'cloud/sync', {});
+        this._devices = res.devices || this._devices;
+        this._cloud = res.cloud || this._cloud;
+        this._notify(`Synced ${res.added + res.updated} device(s) & ${res.scenes_total || 0} scene(s).`);
+      } catch (err) {
+        this._notify(`Sync failed: ${err?.message || err}`);
+      } finally {
+        this._cloudBusy = false;
+        this._render();
+      }
+    });
+    sr.querySelector('#cloud-disconnect-btn')?.addEventListener('click', async () => {
+      this._cloudBusy = true;
+      this._render();
+      try {
+        const res = await this._api('DELETE', 'cloud');
+        this._devices = res.devices || this._devices;
+        this._cloud = res.cloud || { configured: false };
+        this._notify('Disconnected Govee Platform API key.');
+      } catch (err) {
+        this._notify(`Disconnect failed: ${err?.message || err}`);
+      } finally {
+        this._cloudBusy = false;
+        this._render();
+      }
+    });
+
     // Devices events
     sr.querySelector('#toggle-add-dev')?.addEventListener('click', () => {
       this._showAddDevice = !this._showAddDevice;
@@ -1034,9 +1219,16 @@ class GoveeStudioPanel extends HTMLElement {
       el.addEventListener('change', async () => {
         const d = this._devices.find((x) => x.id === el.dataset.proto);
         if (!d) return;
+        const prev = d.protocol_mode;
         d.protocol_mode = el.value;
-        await this._api('PUT', `devices/${d.id}`, { protocol_mode: el.value });
-        this._notify(`Protocol set to ${el.value}`);
+        try {
+          const res = await this._api('PUT', `devices/${d.id}`, { protocol_mode: el.value });
+          if (res?.cloud) this._cloud = res.cloud;
+          this._notify(`Protocol set to ${el.value}`);
+        } catch (err) {
+          d.protocol_mode = prev;
+          this._notify(`Failed: ${err?.message || err}`);
+        }
       })
     );
     sr.querySelectorAll('[data-del-dev]').forEach((el) =>

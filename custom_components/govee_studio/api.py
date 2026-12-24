@@ -11,6 +11,7 @@ from homeassistant.core import HomeAssistant
 
 from .const import DOMAIN, WARM_WHITE_SWATCHES
 from .coordinator import GoveeStudioCoordinator
+from .govee_cloud import GoveeCloudError
 
 
 def _get_coordinator(hass: HomeAssistant) -> GoveeStudioCoordinator:
@@ -36,8 +37,64 @@ class GoveeStudioBootstrapView(HomeAssistantView):
                 "warm_whites": WARM_WHITE_SWATCHES,
                 "playback": coord.playback,
                 "lan_status": coord.lan.get_status(),
+                "cloud": coord.get_cloud_status(),
             }
         )
+
+
+class GoveeStudioCloudConfigView(HomeAssistantView):
+    url = "/api/govee_studio/cloud"
+    name = "api:govee_studio:cloud"
+    requires_auth = True
+
+    async def post(self, request):
+        coord = _get_coordinator(request.app["hass"])
+        body = await request.json() if request.can_read_body else {}
+        api_key = str((body or {}).get("api_key") or "").strip()
+        try:
+            res = await coord.async_set_cloud_api_key(api_key)
+        except GoveeCloudError as err:
+            return self.json({"error": str(err), "cloud": coord.get_cloud_status()}, status_code=400)
+        return self.json(res)
+
+    async def delete(self, request):
+        coord = _get_coordinator(request.app["hass"])
+        await coord.async_clear_cloud_api_key()
+        return self.json({"disconnected": True, "cloud": coord.get_cloud_status(), "devices": coord.data["devices"]})
+
+
+class GoveeStudioCloudSyncView(HomeAssistantView):
+    url = "/api/govee_studio/cloud/sync"
+    name = "api:govee_studio:cloud_sync"
+    requires_auth = True
+
+    async def post(self, request):
+        coord = _get_coordinator(request.app["hass"])
+        try:
+            res = await coord.async_sync_cloud()
+        except GoveeCloudError as err:
+            return self.json({"error": str(err), "cloud": coord.get_cloud_status()}, status_code=502)
+        return self.json(res)
+
+
+class GoveeStudioCloudSceneApplyView(HomeAssistantView):
+    url = "/api/govee_studio/devices/{device_id}/scene"
+    name = "api:govee_studio:device_scene"
+    requires_auth = True
+
+    async def post(self, request, device_id: str):
+        coord = _get_coordinator(request.app["hass"])
+        body = await request.json() if request.can_read_body else {}
+        scene_name = str((body or {}).get("name") or "").strip()
+        if not scene_name:
+            return self.json({"error": "Scene name is required"}, status_code=400)
+        try:
+            res = await coord.async_apply_cloud_scene(device_id, scene_name)
+        except KeyError as err:
+            return self.json({"error": str(err)}, status_code=404)
+        except GoveeCloudError as err:
+            return self.json({"error": str(err), "cloud": coord.get_cloud_status()}, status_code=502)
+        return self.json(res)
 
 
 class GoveeStudioDevicesView(HomeAssistantView):
@@ -73,7 +130,16 @@ class GoveeStudioDeviceDetailView(HomeAssistantView):
             return self.json({"error": "Device not found"}, status_code=404)
         except ValueError as err:
             return self.json({"error": str(err)}, status_code=400)
-        return self.json({"device": dev, "lan_status": coord.lan.get_status(), **dev})
+        except GoveeCloudError as err:
+            return self.json({"error": str(err), "cloud": coord.get_cloud_status()}, status_code=502)
+        return self.json(
+            {
+                "device": dev,
+                "lan_status": coord.lan.get_status(),
+                "cloud": coord.get_cloud_status(),
+                **dev,
+            }
+        )
 
     async def delete(self, request, device_id: str):
         coord = _get_coordinator(request.app["hass"])
@@ -94,6 +160,10 @@ class GoveeStudioDeviceTestView(HomeAssistantView):
             res = await coord.async_test_device(device_id)
         except KeyError:
             return self.json({"error": "Device not found"}, status_code=404)
+        except ValueError as err:
+            return self.json({"error": str(err)}, status_code=400)
+        except GoveeCloudError as err:
+            return self.json({"error": str(err), "cloud": coord.get_cloud_status()}, status_code=502)
         return self.json(res)
 
 
@@ -148,7 +218,9 @@ class GoveeStudioPresetApplyView(HomeAssistantView):
             count = await coord.async_apply_preset(preset_id, (body or {}).get("device_ids"))
         except KeyError:
             return self.json({"error": "Preset not found"}, status_code=404)
-        return self.json({"applied": True, "count": count, "devices": coord.data["devices"]})
+        except GoveeCloudError as err:
+            return self.json({"error": str(err), "cloud": coord.get_cloud_status()}, status_code=502)
+        return self.json({"applied": True, "count": count, "devices": coord.data["devices"], "cloud": coord.get_cloud_status()})
 
 
 class GoveeStudioPresetDeleteView(HomeAssistantView):
@@ -225,6 +297,9 @@ def async_register_views(hass: HomeAssistant) -> None:
     """Register all HTTP views under /api/govee_studio/."""
     for view_cls in (
         GoveeStudioBootstrapView,
+        GoveeStudioCloudConfigView,
+        GoveeStudioCloudSyncView,
+        GoveeStudioCloudSceneApplyView,
         GoveeStudioDevicesView,
         GoveeStudioDeviceDetailView,
         GoveeStudioDeviceTestView,

@@ -87,7 +87,7 @@ class _BaseGoveeEntity(LightEntity):
             name=str(dev.get("name") or f"{sku} ({ip})"),
             manufacturer="Govee",
             model=sku,
-            sw_version=str(dev.get("protocol_mode") or "razer"),
+            sw_version=str(dev.get("protocol_mode") or "standard"),
             configuration_url=None,
         )
 
@@ -134,7 +134,7 @@ class GoveeStudioLightEntity(_BaseGoveeEntity):
 
     @property
     def effect_list(self) -> list[str]:
-        return self._coord.get_effect_list()
+        return self._coord.get_effect_list(self._device_id)
 
     @property
     def effect(self) -> str | None:
@@ -144,6 +144,16 @@ class GoveeStudioLightEntity(_BaseGoveeEntity):
         if anim_id:
             anim = next((a for a in self._coord.data["animations"] if a["id"] == anim_id), None)
             return f"Anim: {anim['name']}" if anim else None
+        active_scene = self._dev.get("active_cloud_scene")
+        if active_scene:
+            sc = next(
+                (s for s in (self._dev.get("cloud_scenes") or []) if s.get("name") == active_scene),
+                None,
+            )
+            if sc:
+                kind = str(sc.get("kind") or "scene")
+                prefix = "DIY: " if kind == "diy" else ("Snapshot: " if kind == "snapshot" else "Scene: ")
+                return f"{prefix}{sc['name']}"
         preset_id = self._dev.get("active_preset_id")
         if preset_id:
             preset = next((p for p in self._coord.data["presets"] if p["id"] == preset_id), None)
@@ -155,6 +165,9 @@ class GoveeStudioLightEntity(_BaseGoveeEntity):
             eff = str(kwargs[ATTR_EFFECT])
             if eff.startswith("Anim: "):
                 await self._coord.async_play_animation(eff[6:], [self._device_id])
+                return
+            if eff.startswith(("Scene: ", "DIY: ", "Snapshot: ")):
+                await self._coord.async_apply_cloud_scene(self._device_id, eff)
                 return
             await self._coord.async_apply_preset(eff, [self._device_id])
             return

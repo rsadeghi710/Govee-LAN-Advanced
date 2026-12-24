@@ -32,6 +32,8 @@ def default_store_data() -> dict[str, Any]:
     warm_ring = ["#FFB86C"] * 13
     return {
         "devices": [],
+        "cloud_api_key": "",
+        "cloud_last_sync": None,
         "presets": [
             {
                 "id": "preset_warm_2700",
@@ -275,6 +277,12 @@ class GoveeStudioStore:
         if "preset_rainbow_halo" not in existing_preset_ids:
             rb_preset = next(p for p in defaults["presets"] if p["id"] == "preset_rainbow_halo")
             data.setdefault("presets", []).insert(0, rb_preset)
+            mutated = True
+        if "cloud_api_key" not in data:
+            data["cloud_api_key"] = ""
+            mutated = True
+        if "cloud_last_sync" not in data:
+            data["cloud_last_sync"] = None
             mutated = True
         if mutated:
             await self._store.async_save(data)

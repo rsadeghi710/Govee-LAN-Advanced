@@ -3,17 +3,25 @@
     "step": {
       "user": {
         "title": "Set up Govee Studio",
-        "description": "Adds the Govee Studio sidebar panel, local LAN UDP controller (ports 4001-4003), presets, timeline animations, and native light devices for your H60A1 and other Govee fixtures.",
+        "description": "Adds the Govee Studio sidebar panel, official Govee Platform API v1 support (independent 13-segment ring + Govee app scenes/DIY), and optional local LAN UDP control.",
         "data": {
           "default_fps": "Default animation frame rate (FPS)",
           "auto_scan": "Automatically scan local LAN on startup"
         }
       },
       "manage": {
-        "title": "Add Govee Light",
+        "title": "Manage Govee Studio",
         "menu_options": {
+          "set_cloud_key": "Set Govee API Key (Official Cloud + Scenes)",
           "add_device": "Add a Govee Light by IP",
           "scan_lan": "Scan Local LAN for Govee Lights"
+        }
+      },
+      "set_cloud_key": {
+        "title": "Connect Govee Platform API",
+        "description": "Get a free API key in the Govee Home app: Profile → Settings (or About Us) → Apply for API Key. Your key stays strictly server-side in Home Assistant.",
+        "data": {
+          "api_key": "Govee API Key"
         }
       },
       "add_device": {
@@ -25,7 +33,7 @@
           "sku": "Model SKU (e.g. H60A1)",
           "layout_type": "Fixture Layout",
           "segment_count": "Number of Segments",
-          "protocol_mode": "LAN Protocol Mode",
+          "protocol_mode": "Protocol Mode",
           "lan_enabled": "Enable Local LAN Control"
         }
       },
@@ -35,10 +43,13 @@
       }
     },
     "error": {
-      "invalid_ip": "Please enter a valid IPv4 address (for example 192.168.1.50)."
+      "invalid_ip": "Please enter a valid IPv4 address (for example 192.168.1.50).",
+      "invalid_api_key": "Govee rejected this API key. Double-check the key from the Govee Home app.",
+      "cloud_error": "Could not reach the Govee Platform API. Check your internet connection and try again."
     },
     "abort": {
-      "already_configured": "Govee Studio is already added. Use Configure on the Govee Studio integration card to scan or add lights.",
+      "already_configured": "Govee Studio is already added. Use Configure on the Govee Studio integration card to connect your API key or add lights.",
+      "cloud_connected": "Govee API connected! Your lights, 13 ring segments, and Govee app scenes have been synced.",
       "device_added": "Light added! It now appears under Settings → Devices and inside Govee Studio.",
       "scan_complete": "LAN scan finished. Any responding Govee lights have been added as Home Assistant devices."
     }
@@ -48,10 +59,18 @@
       "init": {
         "title": "Manage Govee Studio",
         "menu_options": {
+          "set_cloud_key": "Set Govee API Key (Official Cloud + Scenes)",
           "add_device": "Add a Govee Light by IP",
           "scan_lan": "Scan Local LAN for Govee Lights",
           "remove_device": "Remove a Govee Light",
           "settings": "Controller Settings"
+        }
+      },
+      "set_cloud_key": {
+        "title": "Connect Govee Platform API",
+        "description": "Get a free API key in the Govee Home app: Profile → Settings (or About Us) → Apply for API Key. Your key stays strictly server-side in Home Assistant.",
+        "data": {
+          "api_key": "Govee API Key"
         }
       },
       "add_device": {
@@ -63,7 +82,7 @@
           "sku": "Model SKU (e.g. H60A1)",
           "layout_type": "Fixture Layout",
           "segment_count": "Number of Segments",
-          "protocol_mode": "LAN Protocol Mode",
+          "protocol_mode": "Protocol Mode",
           "lan_enabled": "Enable Local LAN Control"
         }
       },
@@ -86,7 +105,9 @@
       }
     },
     "error": {
-      "invalid_ip": "Please enter a valid IPv4 address (for example 192.168.1.50)."
+      "invalid_ip": "Please enter a valid IPv4 address (for example 192.168.1.50).",
+      "invalid_api_key": "Govee rejected this API key. Double-check the key from the Govee Home app.",
+      "cloud_error": "Could not reach the Govee Platform API. Check your internet connection and try again."
     },
     "abort": {
       "no_devices": "No Govee lights are registered yet."

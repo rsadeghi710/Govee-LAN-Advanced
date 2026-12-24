@@ -1,4 +1,4 @@
-"""Coordinator managing Govee Studio devices, presets, animations, and playback."""
+"""Coordinator managing Govee Studio devices, Official Platform API, presets, and animations."""
 
 from __future__ import annotations
 
@@ -10,10 +10,18 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import COMMAND_PORT, DEFAULT_FPS, RAZER_KEEPALIVE_SECONDS
+from .govee_cloud import GoveeCloudClient, GoveeCloudError
 from .govee_lan import GoveeLanClient, hex_to_rgb, is_valid_ipv4
 from .storage import GoveeStudioStore
+
+SCENE_PREFIXES = {
+    "scene": "Scene: ",
+    "diy": "DIY: ",
+    "snapshot": "Snapshot: ",
+}
 
 
 def _now_iso() -> str:
@@ -43,6 +51,15 @@ def _resize_colors(colors: list[str], count: int, fallback: str = "#FFB86C") -> 
         pos = (i / max(1, count - 1)) * max(0, len(colors) - 1)
         out.append(colors[min(len(colors) - 1, round(pos))] or fallback)
     return out
+
+
+def _norm_mac(val: str | None) -> str:
+    return (val or "").upper().replace(":", "").replace("-", "").strip()
+
+
+def format_scene_label(scene: dict[str, Any]) -> str:
+    prefix = SCENE_PREFIXES.get(str(scene.get("kind") or "scene"), "Scene: ")
+    return f"{prefix}{scene.get('name', '')}"
 
 
 def sample_animation(
@@ -124,14 +141,21 @@ def sample_animation(
 
 
 class GoveeStudioCoordinator:
-    """Central runtime coordinator for devices, presets, animations, and LAN UDP."""
+    """Central runtime coordinator for devices, official Cloud API, presets, animations, and LAN UDP."""
 
     def __init__(self, hass: HomeAssistant, default_fps: int = DEFAULT_FPS) -> None:
         self.hass = hass
         self.default_fps = max(1, min(20, int(default_fps)))
         self._store = GoveeStudioStore(hass)
-        self.data: dict[str, Any] = {"devices": [], "presets": [], "animations": []}
+        self.data: dict[str, Any] = {
+            "devices": [],
+            "presets": [],
+            "animations": [],
+            "cloud_api_key": "",
+            "cloud_last_sync": None,
+        }
         self.lan = GoveeLanClient(hass.loop, on_discovered=self._on_udp_discovered)
+        self.cloud = GoveeCloudClient(async_get_clientsession(hass))
         self._listeners: list[Callable[[], None]] = []
         self._device_listeners: list[Callable[[], None]] = []
         self._anim_task: asyncio.Task[None] | None = None
@@ -174,14 +198,17 @@ class GoveeStudioCoordinator:
                 return
 
     async def async_setup(self) -> None:
-        """Load persistent storage, bind UDP discovery listener, and start Razer keepalive."""
+        """Load persistent storage, configure Cloud API client, bind UDP listener, and start keepalive."""
         self.data = await self._store.async_load()
+        api_key = str(self.data.get("cloud_api_key") or "").strip()
+        if api_key:
+            self.cloud.set_api_key(api_key)
         await self.lan.start()
         if self._keepalive_task is None or self._keepalive_task.done():
             self._keepalive_task = self.hass.async_create_task(self._razer_keepalive_loop())
 
     async def _razer_keepalive_loop(self) -> None:
-        """Refresh static Razer/DreamView frames every 20s so fixtures never exit dual-zone mode."""
+        """Refresh static Razer frames only for devices explicitly set to experimental razer mode."""
         try:
             while True:
                 await asyncio.sleep(RAZER_KEEPALIVE_SECONDS)
@@ -189,7 +216,12 @@ class GoveeStudioCoordinator:
                 for dev in list(self.data["devices"]):
                     if dev["id"] in animating:
                         continue
-                    if dev.get("protocol_mode") == "razer" and dev.get("lan_enabled") and dev.get("power"):
+                    if (
+                        dev.get("protocol_mode") == "razer"
+                        and dev.get("lan_enabled")
+                        and dev.get("power")
+                        and is_valid_ipv4(str(dev.get("ip") or ""))
+                    ):
                         await self.lan.send_razer_keepalive(dev)
         except asyncio.CancelledError:
             pass
@@ -210,13 +242,323 @@ class GoveeStudioCoordinator:
         """Persist current store snapshot."""
         await self._store.async_save(self.data)
 
+    def get_cloud_status(self) -> dict[str, Any]:
+        """Return safe cloud status metadata (NEVER exposes the API key)."""
+        status = self.cloud.get_status()
+        return {
+            **status,
+            "last_sync": self.data.get("cloud_last_sync"),
+            "device_count": sum(1 for d in self.data["devices"] if d.get("cloud_device_id")),
+            "scene_count": sum(len(d.get("cloud_scenes") or []) for d in self.data["devices"]),
+        }
+
     def get_device(self, device_id: str) -> dict[str, Any] | None:
         return next((d for d in self.data["devices"] if d["id"] == device_id), None)
 
-    def get_effect_list(self) -> list[str]:
+    def get_device_scenes(self, device_id: str) -> list[dict[str, Any]]:
+        dev = self.get_device(device_id)
+        if not dev:
+            return []
+        return list(dev.get("cloud_scenes") or [])
+
+    def get_effect_list(self, device_id: str | None = None) -> list[str]:
         effects = [p["name"] for p in self.data["presets"]]
+        if device_id:
+            scenes = self.get_device_scenes(device_id)
+            effects.extend(format_scene_label(s) for s in scenes)
         effects.extend(f"Anim: {a['name']}" for a in self.data["animations"])
         return effects
+
+    def _should_use_cloud(self, dev: dict[str, Any]) -> bool:
+        return (
+            self.cloud.has_api_key()
+            and bool(dev.get("cloud_device_id"))
+            and dev.get("protocol_mode") in ("cloud", "hybrid")
+        )
+
+    async def async_set_cloud_api_key(self, api_key: str) -> dict[str, Any]:
+        """Validate a Govee Platform API key against /user/devices, save it server-side, and sync."""
+        cleaned = (api_key or "").strip()
+        if not cleaned or len(cleaned) > 256:
+            raise GoveeCloudError("Please enter a valid Govee API key.")
+        prev_key = str(self.data.get("cloud_api_key") or "").strip()
+        self.cloud.set_api_key(cleaned)
+        try:
+            sync_result = await self.async_sync_cloud(persist_api_key=cleaned)
+        except Exception:
+            self.cloud.set_api_key(prev_key)
+            raise
+        return sync_result
+
+    async def async_clear_cloud_api_key(self) -> None:
+        """Remove stored Govee Platform API key and fall back local fixtures to standard LAN."""
+        self.data["cloud_api_key"] = ""
+        self.data["cloud_last_sync"] = None
+        self.cloud.set_api_key("")
+        self.cloud.last_error = None
+        self.cloud.last_status_code = None
+        for dev in self.data["devices"]:
+            if dev.get("protocol_mode") in ("cloud", "hybrid"):
+                if dev.get("lan_enabled") and is_valid_ipv4(str(dev.get("ip") or "")):
+                    dev["protocol_mode"] = "standard"
+        await self.async_save()
+        self._notify_listeners()
+
+    async def async_sync_cloud(self, persist_api_key: str | None = None) -> dict[str, Any]:
+        """Fetch official devices, capabilities (13 ring segments), scenes, DIY scenes, and snapshots."""
+        cloud_devices = await self.cloud.async_get_devices()
+        added = 0
+        updated = 0
+        scenes_total = 0
+
+        for item in cloud_devices:
+            sku = item["sku"]
+            cid = item["device"]
+            cname = item["deviceName"]
+            caps = item.get("capabilities") or {}
+            mac_norm = _norm_mac(cid)
+
+            scenes = await self.cloud.async_get_scenes(sku, cid)
+            diy_scenes = await self.cloud.async_get_diy_scenes(sku, cid)
+            raw_scenes = list(caps.get("snapshots") or []) + scenes + diy_scenes
+            deduped: list[dict[str, Any]] = []
+            seen_keys: set[tuple[str, str]] = set()
+            for sc in raw_scenes:
+                k = (str(sc.get("kind") or "scene"), str(sc.get("name") or ""))
+                if not k[1] or k in seen_keys:
+                    continue
+                seen_keys.add(k)
+                deduped.append(sc)
+            scenes_total += len(deduped)
+
+            has_segments = bool(
+                caps.get("has_segmented_rgb")
+                or caps.get("has_segmented_brightness")
+                or "H60A1" in sku
+            )
+            seg_min = int(caps.get("segment_min", 0)) if has_segments else 0
+            seg_max = int(caps.get("segment_max", 12 if "H60A1" in sku else 0)) if has_segments else 0
+            seg_count = max(1, int(caps.get("segment_count", seg_max - seg_min + 1))) if has_segments else 1
+            is_h60a1 = "H60A1" in sku or (has_segments and seg_count == 13)
+            min_kelvin = int(caps.get("min_kelvin", 2200))
+            max_kelvin = int(caps.get("max_kelvin", 6500))
+
+            existing = next(
+                (
+                    d
+                    for d in self.data["devices"]
+                    if d.get("cloud_device_id") == cid
+                    or (mac_norm and _norm_mac(d.get("mac")) == mac_norm)
+                ),
+                None,
+            )
+            if existing is None:
+                existing = next(
+                    (
+                        d
+                        for d in self.data["devices"]
+                        if not d.get("cloud_device_id")
+                        and str(d.get("sku") or "").upper() == sku
+                        and str(d.get("name") or "").strip().lower() == cname.strip().lower()
+                    ),
+                    None,
+                )
+
+            if existing:
+                was_unlinked = not existing.get("cloud_device_id")
+                existing["cloud_device_id"] = cid
+                if not existing.get("mac"):
+                    existing["mac"] = cid
+                existing["sku"] = sku
+                if was_unlinked or str(existing.get("name") or "").startswith(("Govee (", f"{sku} (")):
+                    existing["name"] = cname
+                existing["segment_count"] = seg_count
+                existing["segment_min"] = seg_min
+                existing["segment_max"] = seg_max
+                existing["segments"] = _resize_colors(
+                    existing.get("segments") or [], seg_count, existing.get("main_color", "#FFB86C")
+                )
+                existing["min_kelvin"] = min_kelvin
+                existing["max_kelvin"] = max_kelvin
+                existing["capabilities"] = caps
+                existing["cloud_scenes"] = deduped
+                if existing.get("layout_type") != "ceiling_ring_main" and is_h60a1:
+                    existing["layout_type"] = "ceiling_ring_main"
+                has_lan_ip = existing.get("lan_enabled") and is_valid_ipv4(str(existing.get("ip") or ""))
+                if was_unlinked or existing.get("protocol_mode") in ("standard", "ptReal", "razer", None):
+                    existing["protocol_mode"] = "hybrid" if has_lan_ip else "cloud"
+                existing["online"] = True
+                existing["last_seen"] = _now_iso()
+                updated += 1
+            else:
+                layout_type = "ceiling_ring_main" if is_h60a1 else ("strip" if has_segments else "bulb")
+                self.data["devices"].append(
+                    {
+                        "id": f"govee_{uuid.uuid4().hex[:6]}",
+                        "name": cname,
+                        "mac": cid,
+                        "cloud_device_id": cid,
+                        "sku": sku,
+                        "room": "",
+                        "ip": "",
+                        "port": COMMAND_PORT,
+                        "layout_type": layout_type,
+                        "segment_count": seg_count,
+                        "segment_min": seg_min,
+                        "segment_max": seg_max,
+                        "min_kelvin": min_kelvin,
+                        "max_kelvin": max_kelvin,
+                        "capabilities": caps,
+                        "cloud_scenes": deduped,
+                        "lan_enabled": False,
+                        "protocol_mode": "cloud",
+                        "main_zone_position": "last",
+                        "razer_gradient": False,
+                        "power": True,
+                        "ring_power": True,
+                        "main_power": True,
+                        "brightness": 100,
+                        "ring_brightness": 100,
+                        "main_brightness": 80,
+                        "segments": ["#FFB86C"] * seg_count,
+                        "main_color": "#FFB86C",
+                        "color_temp_kelvin": None,
+                        "active_preset_id": None,
+                        "active_animation_id": None,
+                        "active_cloud_scene": None,
+                        "online": True,
+                        "last_seen": _now_iso(),
+                    }
+                )
+                added += 1
+
+        if persist_api_key is not None:
+            self.data["cloud_api_key"] = persist_api_key
+        self.data["cloud_last_sync"] = _now_iso()
+        await self.async_save()
+        if added or updated:
+            self._notify_device_listeners()
+        self._notify_listeners()
+        return {
+            "added": added,
+            "updated": updated,
+            "scenes_total": scenes_total,
+            "cloud": self.get_cloud_status(),
+            "devices": self.data["devices"],
+        }
+
+    async def _apply_cloud_state(
+        self,
+        dev: dict[str, Any],
+        changed_keys: set[str],
+        *,
+        is_hybrid: bool,
+        force_all: bool = False,
+    ) -> bool:
+        """Send validated official API commands. Returns True if whole-light LAN should be skipped."""
+        sku = str(dev["sku"])
+        cid = str(dev["cloud_device_id"])
+        caps = dev.get("capabilities") or {}
+        seg_min = int(dev.get("segment_min", 0))
+        seg_count = max(1, int(dev.get("segment_count", 13)))
+        seg_max = int(dev.get("segment_max", seg_min + seg_count - 1))
+        all_segs = list(range(seg_min, seg_max + 1))
+        has_seg_rgb = bool(caps.get("has_segmented_rgb", dev.get("layout_type") == "ceiling_ring_main"))
+        has_seg_bri = bool(caps.get("has_segmented_brightness", dev.get("layout_type") == "ceiling_ring_main"))
+
+        whole_keys = {"power", "brightness", "color_temp_kelvin", "main_color", "main_power", "main_brightness"}
+        ring_keys = {"segments", "ring_power", "ring_brightness"}
+        has_whole_change = force_all or bool(changed_keys & whole_keys)
+        has_ring_change = force_all or bool(changed_keys & ring_keys)
+
+        # Turning fixture completely off
+        if "power" in changed_keys and not dev.get("power"):
+            if not is_hybrid or not (dev.get("lan_enabled") and is_valid_ipv4(str(dev.get("ip") or ""))):
+                await self.cloud.async_set_power(sku, cid, False)
+                return True
+            return False
+
+        # Turning fixture on (only via Cloud if not hybrid LAN)
+        if ("power" in changed_keys and dev.get("power")) and not is_hybrid:
+            await self.cloud.async_set_power(sku, cid, True)
+
+        # Ring segment controls (official segmentedColorRgb / segmentedBrightness)
+        if has_ring_change and (has_seg_rgb or has_seg_bri):
+            # Avoid redundant segmentedColorRgb when whole-light color picker changed both main & uniform segments
+            uniform_whole_color = (
+                not force_all
+                and "main_color" in changed_keys
+                and "segments" in changed_keys
+                and len(set(dev.get("segments") or [])) == 1
+                and (dev.get("segments") or [None])[0] == dev.get("main_color")
+                and "ring_power" not in changed_keys
+                and "ring_brightness" not in changed_keys
+            )
+            if "ring_power" in changed_keys and not dev.get("ring_power", True):
+                if has_seg_bri:
+                    await self.cloud.async_set_segment_brightness(sku, cid, all_segs, 0)
+                elif has_seg_rgb:
+                    await self.cloud.async_set_segment_colors(sku, cid, ["#000000"] * len(all_segs), seg_min, seg_max)
+            elif not uniform_whole_color:
+                if ("ring_power" in changed_keys or "ring_brightness" in changed_keys or force_all) and has_seg_bri:
+                    rb = int(dev.get("ring_brightness", 100)) if dev.get("ring_power", True) else 0
+                    await self.cloud.async_set_segment_brightness(sku, cid, all_segs, rb)
+                if ("segments" in changed_keys or ("ring_power" in changed_keys and dev.get("ring_power", True)) or force_all) and has_seg_rgb:
+                    await self.cloud.async_set_segment_colors(
+                        sku, cid, list(dev.get("segments") or []), seg_min, seg_max
+                    )
+
+        if is_hybrid:
+            # In hybrid mode, skip LAN if the change was ring-only so local LAN never overwrites the ring
+            return not has_whole_change
+
+        # Pure official Cloud mode handles main panel / whole light too
+        if "color_temp_kelvin" in changed_keys and dev.get("color_temp_kelvin"):
+            await self.cloud.async_set_color_temp(sku, cid, int(dev["color_temp_kelvin"]))
+        elif force_all or "main_color" in changed_keys or ("main_power" in changed_keys and dev.get("main_power")):
+            await self.cloud.async_set_color_rgb(sku, cid, str(dev.get("main_color", "#FFB86C")))
+        elif "main_power" in changed_keys and not dev.get("main_power"):
+            await self.cloud.async_set_color_rgb(sku, cid, "#000000")
+
+        if force_all or "brightness" in changed_keys or "main_brightness" in changed_keys:
+            bri = dev.get("main_brightness") if ("main_brightness" in changed_keys or force_all) else dev.get("brightness")
+            if dev.get("power", True) and bri is not None:
+                val = int(bri)
+                if val > 0:
+                    await self.cloud.async_set_brightness(sku, cid, max(1, min(100, val)))
+        return True
+
+    async def async_apply_cloud_scene(self, device_id: str, scene_name: str) -> dict[str, Any]:
+        """Activate a synced Govee dynamic scene, DIY scene, or snapshot on one device."""
+        dev = self.get_device(device_id)
+        if not dev:
+            raise KeyError("Device not found")
+        if not self.cloud.has_api_key() or not dev.get("cloud_device_id"):
+            raise GoveeCloudError("Connect your Govee Platform API key first to trigger Govee app scenes.")
+
+        target = str(scene_name or "").strip()
+        for prefix in SCENE_PREFIXES.values():
+            if target.startswith(prefix):
+                target = target[len(prefix):].strip()
+                break
+
+        scenes = list(dev.get("cloud_scenes") or [])
+        scene = next(
+            (s for s in scenes if str(s.get("name") or "").strip().lower() == target.lower()),
+            None,
+        )
+        if not scene:
+            raise KeyError(f"Scene '{target}' not found for this device")
+
+        await self.async_stop_animation()
+        await self.cloud.async_apply_scene(str(dev["sku"]), str(dev["cloud_device_id"]), scene)
+        dev["power"] = True
+        dev["active_cloud_scene"] = scene["name"]
+        dev["active_preset_id"] = None
+        dev["active_animation_id"] = None
+        await self.async_save()
+        self._notify_listeners()
+        return {"applied": True, "scene": scene, "device": dev, "cloud": self.get_cloud_status()}
 
     def _resolve_ha_friendly_name(self, mac: str, sku: str, ip: str) -> str:
         """Pull the user's real device name from Home Assistant's device registry if available."""
@@ -224,9 +566,8 @@ class GoveeStudioCoordinator:
             from homeassistant.helpers import device_registry as dr
 
             reg = dr.async_get(self.hass)
-            mac_clean = (mac or "").upper().replace(":", "")
+            mac_clean = _norm_mac(mac)
             for entry in reg.devices.values():
-                # Skip our own integration entries
                 if any(id_tuple[0] == "govee_studio" for id_tuple in entry.identifiers):
                     continue
                 haystack = " ".join(
@@ -245,22 +586,23 @@ class GoveeStudioCoordinator:
         return f"{sku} ({ip.split('.')[-1]})"
 
     async def async_scan_lan(self) -> dict[str, Any]:
-        """Scan local LAN via UDP multicast/broadcast and add newly discovered fixtures."""
+        """Scan local LAN via UDP multicast/broadcast and add/update fixtures."""
         discovered = await self.lan.scan(timeout=2.4)
         added = 0
         updated = 0
         for item in discovered:
             mac = str(item.get("device") or "")
+            mac_clean = _norm_mac(mac)
             ip = str(item["ip"])
             sku = str(item.get("sku") or "GOVEE").upper()
             friendly = self._resolve_ha_friendly_name(mac, sku, ip)
 
-            # Match by MAC first (handles DHCP IP changes), then by IP
             existing = next(
                 (
                     d
                     for d in self.data["devices"]
-                    if (mac and d.get("mac") == mac) or d.get("ip") == ip
+                    if (mac_clean and _norm_mac(d.get("mac")) == mac_clean)
+                    or (d.get("ip") and d.get("ip") == ip)
                 ),
                 None,
             )
@@ -269,6 +611,9 @@ class GoveeStudioCoordinator:
                 existing["sku"] = sku
                 if mac:
                     existing["mac"] = mac
+                existing["lan_enabled"] = True
+                if existing.get("protocol_mode") == "cloud" and existing.get("cloud_device_id"):
+                    existing["protocol_mode"] = "hybrid"
                 existing["online"] = True
                 existing["last_seen"] = _now_iso()
                 updated += 1
@@ -281,22 +626,35 @@ class GoveeStudioCoordinator:
                     "id": f"govee_{uuid.uuid4().hex[:6]}",
                     "name": friendly,
                     "mac": mac,
+                    "cloud_device_id": "",
                     "sku": sku,
                     "room": "",
                     "ip": ip,
                     "port": COMMAND_PORT,
                     "layout_type": "ceiling_ring_main" if is_h60a1 else "strip",
                     "segment_count": seg_count,
+                    "segment_min": 0,
+                    "segment_max": max(0, seg_count - 1),
+                    "min_kelvin": 2200,
+                    "max_kelvin": 6500,
+                    "capabilities": {},
+                    "cloud_scenes": [],
                     "lan_enabled": True,
                     "protocol_mode": "standard",
+                    "main_zone_position": "last",
+                    "razer_gradient": False,
                     "power": True,
+                    "ring_power": True,
+                    "main_power": True,
                     "brightness": 80,
                     "ring_brightness": 80,
                     "main_brightness": 80,
                     "segments": ["#FFB86C"] * seg_count,
                     "main_color": "#FFB86C",
+                    "color_temp_kelvin": None,
                     "active_preset_id": None,
                     "active_animation_id": None,
+                    "active_cloud_scene": None,
                     "online": True,
                     "last_seen": _now_iso(),
                 }
@@ -316,12 +674,34 @@ class GoveeStudioCoordinator:
         }
 
     async def async_test_device(self, device_id: str) -> dict[str, Any]:
-        """Send an immediate LAN test matching the device's active mode."""
+        """Send an immediate test flash via Official Cloud API or local LAN."""
         dev = self.get_device(device_id)
         if not dev:
             raise KeyError("Device not found")
+        if self._should_use_cloud(dev) and dev.get("protocol_mode") == "cloud":
+            sku = str(dev["sku"])
+            cid = str(dev["cloud_device_id"])
+            await self.cloud.async_set_power(sku, cid, True)
+            if (dev.get("capabilities") or {}).get("has_segmented_rgb") or dev.get("layout_type") == "ceiling_ring_main":
+                seg_min = int(dev.get("segment_min", 0))
+                seg_count = int(dev.get("segment_count", 13))
+                seg_max = int(dev.get("segment_max", seg_min + seg_count - 1))
+                await self.cloud.async_set_segment_colors(
+                    sku,
+                    cid,
+                    ["#FF0080" if i % 2 == 0 else "#00D2FF" for i in range(seg_count)],
+                    seg_min,
+                    seg_max,
+                )
+            else:
+                await self.cloud.async_set_color_rgb(sku, cid, "#00D2FF")
+            return {"ok": True, "mode": "cloud", "cloud": self.get_cloud_status()}
+
+        ip = str(dev.get("ip") or "")
+        if not is_valid_ipv4(ip):
+            raise ValueError("This device has no local IPv4 address set.")
         res = await self.lan.test_device(
-            str(dev["ip"]),
+            ip,
             int(dev.get("port", COMMAND_PORT)),
             protocol_mode=str(dev.get("protocol_mode", "standard")),
             main_zone_position=str(dev.get("main_zone_position", "last")),
@@ -334,23 +714,34 @@ class GoveeStudioCoordinator:
         if not is_valid_ipv4(ip):
             raise ValueError("Please provide a valid IPv4 address.")
         layout = payload.get("layout_type", "ceiling_ring_main")
-        seg_count = 1 if layout == "bulb" else max(1, min(40, int(payload.get("segment_count", 13 if layout == "ceiling_ring_main" else 10))))
+        seg_count = (
+            1
+            if layout == "bulb"
+            else max(1, min(40, int(payload.get("segment_count", 13 if layout == "ceiling_ring_main" else 10))))
+        )
         main_color = str(payload.get("main_color", "#FFB86C"))
-        default_proto = "razer" if layout == "ceiling_ring_main" else "standard"
+        default_proto = "standard"
         dev = {
             "id": payload.get("id") or f"govee_{uuid.uuid4().hex[:6]}",
             "name": str(payload.get("name") or f"Govee ({ip.split('.')[-1]})").strip(),
             "mac": str(payload.get("mac") or ""),
+            "cloud_device_id": str(payload.get("cloud_device_id") or ""),
             "sku": str(payload.get("sku") or ("H60A1" if layout == "ceiling_ring_main" else "H61A1")).upper(),
             "room": str(payload.get("room") or "").strip(),
             "ip": ip,
             "port": int(payload.get("port") or COMMAND_PORT),
             "layout_type": layout,
             "segment_count": seg_count,
+            "segment_min": 0,
+            "segment_max": max(0, seg_count - 1),
+            "min_kelvin": 2200,
+            "max_kelvin": 6500,
+            "capabilities": {},
+            "cloud_scenes": [],
             "lan_enabled": bool(payload.get("lan_enabled", True)),
             "protocol_mode": payload.get("protocol_mode") or default_proto,
             "main_zone_position": payload.get("main_zone_position") or "last",
-            "razer_gradient": bool(payload.get("razer_gradient", True)),
+            "razer_gradient": bool(payload.get("razer_gradient", False)),
             "power": True,
             "ring_power": True,
             "main_power": True,
@@ -359,8 +750,10 @@ class GoveeStudioCoordinator:
             "main_brightness": 80,
             "segments": [main_color] * seg_count,
             "main_color": main_color,
+            "color_temp_kelvin": None,
             "active_preset_id": None,
             "active_animation_id": None,
+            "active_cloud_scene": None,
             "online": True,
             "last_seen": _now_iso(),
         }
@@ -439,8 +832,12 @@ class GoveeStudioCoordinator:
             "razer_gradient",
         ):
             if meta_key in patch:
-                if meta_key == "ip" and not is_valid_ipv4(str(patch["ip"])):
-                    raise ValueError("Invalid IPv4 address")
+                if meta_key == "ip":
+                    ip_val = str(patch["ip"] or "").strip()
+                    if ip_val and not is_valid_ipv4(ip_val):
+                        raise ValueError("Invalid IPv4 address")
+                    dev["ip"] = ip_val
+                    continue
                 if meta_key in ("protocol_mode", "main_zone_position", "razer_gradient") and dev.get(meta_key) != patch[meta_key]:
                     changed_keys.add(meta_key)
                 dev[meta_key] = patch[meta_key]
@@ -449,6 +846,7 @@ class GoveeStudioCoordinator:
             dev["segments"] = _resize_colors(dev["segments"], int(dev["segment_count"]), dev["main_color"])
         if any(k in patch for k in ("segments", "main_color", "color_temp_kelvin")):
             dev["active_preset_id"] = None
+            dev["active_cloud_scene"] = None
 
         control_keys = {
             "power",
@@ -464,12 +862,23 @@ class GoveeStudioCoordinator:
             "main_zone_position",
             "razer_gradient",
         }
+        active_changes = changed_keys or (set(patch.keys()) & control_keys)
         if set(patch.keys()) & control_keys:
-            await self.lan.apply_device_state(
-                dev,
-                changed_keys=changed_keys or (set(patch.keys()) & control_keys),
-                prev_segments=prev_segments,
-            )
+            if self._should_use_cloud(dev):
+                is_hybrid = dev.get("protocol_mode") == "hybrid" and bool(dev.get("lan_enabled")) and is_valid_ipv4(str(dev.get("ip") or ""))
+                skip_lan = await self._apply_cloud_state(
+                    dev, active_changes, is_hybrid=is_hybrid
+                )
+                if is_hybrid and not skip_lan:
+                    lan_keys = active_changes - {"segments", "ring_power", "ring_brightness"}
+                    if lan_keys:
+                        await self.lan.apply_device_state(
+                            dev, changed_keys=lan_keys, prev_segments=prev_segments
+                        )
+            elif dev.get("lan_enabled") and is_valid_ipv4(str(dev.get("ip") or "")):
+                await self.lan.apply_device_state(
+                    dev, changed_keys=active_changes, prev_segments=prev_segments
+                )
         await self.async_save()
         self._notify_listeners()
         return dev
@@ -489,7 +898,9 @@ class GoveeStudioCoordinator:
                 continue
             dev["power"] = True
             dev["color_temp_kelvin"] = None
-            dev["segments"] = _resize_colors(preset.get("ring_colors", []), int(dev["segment_count"]), preset.get("main_color", "#FFB86C"))
+            dev["segments"] = _resize_colors(
+                preset.get("ring_colors", []), int(dev["segment_count"]), preset.get("main_color", "#FFB86C")
+            )
             dev["main_color"] = preset.get("main_color", "#FFB86C")
             dev["ring_brightness"] = int(preset.get("ring_brightness", 80))
             dev["main_brightness"] = int(preset.get("main_brightness", 80))
@@ -498,7 +909,21 @@ class GoveeStudioCoordinator:
             dev["brightness"] = max(dev["ring_brightness"], dev["main_brightness"], 1)
             dev["active_preset_id"] = preset["id"]
             dev["active_animation_id"] = None
-            await self.lan.apply_device_state(dev, force_all=True)
+            dev["active_cloud_scene"] = None
+            if self._should_use_cloud(dev):
+                is_hybrid = dev.get("protocol_mode") == "hybrid" and bool(dev.get("lan_enabled")) and is_valid_ipv4(str(dev.get("ip") or ""))
+                await self._apply_cloud_state(
+                    dev,
+                    {"power", "segments", "ring_power", "ring_brightness", "main_color", "main_power", "main_brightness"},
+                    is_hybrid=False if not is_hybrid else True,
+                    force_all=True,
+                )
+                if is_hybrid:
+                    await self.lan.apply_device_state(
+                        dev, changed_keys={"power", "main_color", "brightness"}, prev_segments=[]
+                    )
+            else:
+                await self.lan.apply_device_state(dev, force_all=True)
             count += 1
         await self.async_save()
         self._notify_listeners()
@@ -533,7 +958,10 @@ class GoveeStudioCoordinator:
                 d["id"] for d in self.data["devices"][:1]
             ]
 
-        fps = max(1, min(20, int(anim.get("fps") or self.default_fps)))
+        # Official Cloud API is rate-limited, so cap cloud-backed animations gently
+        raw_fps = max(1, min(20, int(anim.get("fps") or self.default_fps)))
+        uses_cloud = any(self._should_use_cloud(self.get_device(d_id) or {}) for d_id in valid)
+        fps = min(raw_fps, 1) if uses_cloud else raw_fps
         duration_ms = max(500, int(anim.get("duration_ms", 6000)))
         loop = bool(anim.get("loop", True))
         ring_only = bool(anim.get("ring_only", False))
@@ -553,6 +981,7 @@ class GoveeStudioCoordinator:
                 dev["power"] = True
                 dev["ring_power"] = True
                 dev["active_animation_id"] = anim["id"]
+                dev["active_cloud_scene"] = None
 
         async def _runner() -> None:
             start = time.monotonic()
@@ -578,11 +1007,21 @@ class GoveeStudioCoordinator:
                             dev["main_brightness"] = frame["main_brightness"]
                             dev["brightness"] = max(frame["ring_brightness"], frame["main_brightness"], 1)
                             changed |= {"main_color", "ring_brightness", "main_brightness", "brightness"}
-                        await self.lan.apply_device_state(
-                            dev,
-                            changed_keys=changed,
-                            is_animation_frame=True,
-                        )
+                        if self._should_use_cloud(dev):
+                            try:
+                                await self._apply_cloud_state(
+                                    dev,
+                                    changed,
+                                    is_hybrid=dev.get("protocol_mode") == "hybrid",
+                                )
+                            except GoveeCloudError:
+                                break
+                        else:
+                            await self.lan.apply_device_state(
+                                dev,
+                                changed_keys=changed,
+                                is_animation_frame=True,
+                            )
                     self._notify_listeners()
                     await asyncio.sleep(interval)
             except asyncio.CancelledError:
