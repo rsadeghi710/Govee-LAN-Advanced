@@ -46,3 +46,14 @@ DEFAULT_AURORA_RING = [
     "#6366F1", "#8B5CF6", "#A855F7", "#6366F1", "#3B82F6",
     "#06B6D4", "#10B981", "#34D399",
 ]
+
+DEFAULT_RAINBOW_RING = [
+    "#FF0080", "#FF00FF", "#9D00FF", "#4B00FF", "#0066FF",
+    "#00CCFF", "#00FFCC", "#00FF66", "#80FF00", "#FFEE00",
+    "#FF9900", "#FF3300", "#FF0040",
+]
+
+# Govee local LAN Razer / DreamView mode enable/disable frames (UDP 4003)
+RAZER_ENABLE_PT = "uwABsQEK"   # BB 00 01 B1 01 0A
+RAZER_DISABLE_PT = "uwABsQAL"  # BB 00 01 B1 00 0B
+RAZER_KEEPALIVE_SECONDS = 20.0

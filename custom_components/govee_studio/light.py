@@ -1,4 +1,4 @@
-"""Light entities exposing every Govee Studio fixture as a real Home Assistant device."""
+"""Light entities exposing every Govee Studio fixture plus separate Outer Ring & Main Panel lights."""
 
 from __future__ import annotations
 
@@ -28,17 +28,21 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up Govee Studio light entities and subscribe to dynamically added devices."""
+    """Set up whole-fixture, Outer Ring, and Main Panel light entities dynamically."""
     coord: GoveeStudioCoordinator = hass.data[DOMAIN]["coordinator"]
     known_ids: set[str] = set()
 
     def _add_new_lights() -> None:
-        new_entities: list[GoveeStudioLightEntity] = []
+        new_entities: list[LightEntity] = []
         for dev in coord.data["devices"]:
             dev_id = dev["id"]
-            if dev_id not in known_ids:
-                known_ids.add(dev_id)
-                new_entities.append(GoveeStudioLightEntity(coord, dev_id))
+            if dev_id in known_ids:
+                continue
+            known_ids.add(dev_id)
+            new_entities.append(GoveeStudioLightEntity(coord, dev_id))
+            if dev.get("layout_type") == "ceiling_ring_main":
+                new_entities.append(GoveeStudioRingLightEntity(coord, dev_id))
+                new_entities.append(GoveeStudioMainLightEntity(coord, dev_id))
         if new_entities:
             async_add_entities(new_entities)
 
@@ -46,20 +50,12 @@ async def async_setup_entry(
     entry.async_on_unload(coord.register_device_listener(_add_new_lights))
 
 
-class GoveeStudioLightEntity(LightEntity):
-    """Represents a Govee fixture managed by Govee Studio over local LAN."""
-
+class _BaseGoveeEntity(LightEntity):
     _attr_has_entity_name = True
-    _attr_name = None
-    _attr_supported_color_modes = {ColorMode.RGB, ColorMode.COLOR_TEMP}
-    _attr_min_color_temp_kelvin = 2200
-    _attr_max_color_temp_kelvin = 6500
-    _attr_supported_features = LightEntityFeature.EFFECT
 
     def __init__(self, coordinator: GoveeStudioCoordinator, device_id: str) -> None:
         self._coord = coordinator
         self._device_id = device_id
-        self._attr_unique_id = f"{DOMAIN}_light_{device_id}"
         self._unsub = None
 
     async def async_added_to_hass(self) -> None:
@@ -82,6 +78,34 @@ class GoveeStudioLightEntity(LightEntity):
         return self._dev is not None
 
     @property
+    def device_info(self) -> DeviceInfo:
+        dev = self._dev or {}
+        sku = str(dev.get("sku") or "Govee LAN")
+        ip = str(dev.get("ip") or "")
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._device_id)},
+            name=str(dev.get("name") or f"{sku} ({ip})"),
+            manufacturer="Govee",
+            model=sku,
+            sw_version=str(dev.get("protocol_mode") or "razer"),
+            configuration_url=None,
+        )
+
+
+class GoveeStudioLightEntity(_BaseGoveeEntity):
+    """Represents the full Govee fixture managed by Govee Studio."""
+
+    _attr_name = None
+    _attr_supported_color_modes = {ColorMode.RGB, ColorMode.COLOR_TEMP}
+    _attr_min_color_temp_kelvin = 2200
+    _attr_max_color_temp_kelvin = 6500
+    _attr_supported_features = LightEntityFeature.EFFECT
+
+    def __init__(self, coordinator: GoveeStudioCoordinator, device_id: str) -> None:
+        super().__init__(coordinator, device_id)
+        self._attr_unique_id = f"{DOMAIN}_light_{device_id}"
+
+    @property
     def color_mode(self) -> ColorMode:
         if self._dev and self._dev.get("color_temp_kelvin"):
             return ColorMode.COLOR_TEMP
@@ -93,20 +117,6 @@ class GoveeStudioLightEntity(LightEntity):
             return None
         val = self._dev.get("color_temp_kelvin")
         return int(val) if val else None
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        dev = self._dev or {}
-        sku = str(dev.get("sku") or "Govee LAN")
-        ip = str(dev.get("ip") or "")
-        return DeviceInfo(
-            identifiers={(DOMAIN, self._device_id)},
-            name=str(dev.get("name") or f"{sku} ({ip})"),
-            manufacturer="Govee",
-            model=sku,
-            sw_version=str(dev.get("protocol_mode") or "standard"),
-            configuration_url=None,
-        )
 
     @property
     def is_on(self) -> bool:
@@ -156,8 +166,6 @@ class GoveeStudioLightEntity(LightEntity):
         if ATTR_BRIGHTNESS in kwargs:
             pct = max(1, min(100, round((kwargs[ATTR_BRIGHTNESS] / 255.0) * 100)))
             patch["brightness"] = pct
-            patch["ring_brightness"] = pct
-            patch["main_brightness"] = pct
         if ATTR_COLOR_TEMP_KELVIN in kwargs:
             patch["color_temp_kelvin"] = max(2200, min(6500, int(kwargs[ATTR_COLOR_TEMP_KELVIN])))
         elif ATTR_RGB_COLOR in kwargs:
@@ -174,3 +182,100 @@ class GoveeStudioLightEntity(LightEntity):
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._coord.async_stop_animation()
         await self._coord.async_update_device_state(self._device_id, {"power": False})
+
+
+class GoveeStudioRingLightEntity(_BaseGoveeEntity):
+    """Independent Outer Ring light entity for H60A1 (never alters the Main Panel)."""
+
+    _attr_name = "Outer Ring"
+    _attr_icon = "mdi:circle-outline"
+    _attr_color_mode = ColorMode.RGB
+    _attr_supported_color_modes = {ColorMode.RGB}
+    _attr_supported_features = LightEntityFeature.EFFECT
+
+    def __init__(self, coordinator: GoveeStudioCoordinator, device_id: str) -> None:
+        super().__init__(coordinator, device_id)
+        self._attr_unique_id = f"{DOMAIN}_ring_{device_id}"
+
+    @property
+    def is_on(self) -> bool:
+        return bool(self._dev and self._dev.get("power", False) and self._dev.get("ring_power", True))
+
+    @property
+    def brightness(self) -> int:
+        pct = int(self._dev.get("ring_brightness", 100)) if self._dev else 0
+        return round((pct / 100.0) * 255)
+
+    @property
+    def rgb_color(self) -> tuple[int, int, int]:
+        segs = (self._dev or {}).get("segments") or ["#FFB86C"]
+        return hex_to_rgb(segs[0])
+
+    @property
+    def effect_list(self) -> list[str]:
+        return [a["name"] for a in self._coord.data["animations"]]
+
+    @property
+    def effect(self) -> str | None:
+        anim_id = self._dev.get("active_animation_id") if self._dev else None
+        if not anim_id:
+            return None
+        anim = next((a for a in self._coord.data["animations"] if a["id"] == anim_id), None)
+        return anim["name"] if anim else None
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        if ATTR_EFFECT in kwargs:
+            await self._coord.async_play_animation(str(kwargs[ATTR_EFFECT]), [self._device_id])
+            return
+        patch: dict[str, Any] = {"power": True, "ring_power": True}
+        if ATTR_BRIGHTNESS in kwargs:
+            patch["ring_brightness"] = max(1, min(100, round((kwargs[ATTR_BRIGHTNESS] / 255.0) * 100)))
+        if ATTR_RGB_COLOR in kwargs:
+            r, g, b = kwargs[ATTR_RGB_COLOR]
+            hex_col = f"#{int(r):02X}{int(g):02X}{int(b):02X}"
+            seg_count = int((self._dev or {}).get("segment_count", 13))
+            patch["segments"] = [hex_col] * seg_count
+        await self._coord.async_update_device_state(self._device_id, patch)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._coord.async_stop_animation()
+        await self._coord.async_update_device_state(self._device_id, {"ring_power": False})
+
+
+class GoveeStudioMainLightEntity(_BaseGoveeEntity):
+    """Independent Main Center Panel entity for H60A1 (never interrupts the spinning ring)."""
+
+    _attr_name = "Main Panel"
+    _attr_icon = "mdi:ceiling-light"
+    _attr_color_mode = ColorMode.RGB
+    _attr_supported_color_modes = {ColorMode.RGB}
+
+    def __init__(self, coordinator: GoveeStudioCoordinator, device_id: str) -> None:
+        super().__init__(coordinator, device_id)
+        self._attr_unique_id = f"{DOMAIN}_main_{device_id}"
+
+    @property
+    def is_on(self) -> bool:
+        return bool(self._dev and self._dev.get("power", False) and self._dev.get("main_power", True))
+
+    @property
+    def brightness(self) -> int:
+        pct = int(self._dev.get("main_brightness", 80)) if self._dev else 0
+        return round((pct / 100.0) * 255)
+
+    @property
+    def rgb_color(self) -> tuple[int, int, int]:
+        hex_col = self._dev.get("main_color", "#FFB86C") if self._dev else "#FFB86C"
+        return hex_to_rgb(hex_col)
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        patch: dict[str, Any] = {"power": True, "main_power": True}
+        if ATTR_BRIGHTNESS in kwargs:
+            patch["main_brightness"] = max(1, min(100, round((kwargs[ATTR_BRIGHTNESS] / 255.0) * 100)))
+        if ATTR_RGB_COLOR in kwargs:
+            r, g, b = kwargs[ATTR_RGB_COLOR]
+            patch["main_color"] = f"#{int(r):02X}{int(g):02X}{int(b):02X}"
+        await self._coord.async_update_device_state(self._device_id, patch)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._coord.async_update_device_state(self._device_id, {"main_power": False})

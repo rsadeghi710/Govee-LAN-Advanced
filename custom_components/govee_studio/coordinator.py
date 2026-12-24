@@ -11,7 +11,7 @@ from typing import Any, Callable
 
 from homeassistant.core import HomeAssistant
 
-from .const import COMMAND_PORT, DEFAULT_FPS
+from .const import COMMAND_PORT, DEFAULT_FPS, RAZER_KEEPALIVE_SECONDS
 from .govee_lan import GoveeLanClient, hex_to_rgb, is_valid_ipv4
 from .storage import GoveeStudioStore
 
@@ -135,6 +135,7 @@ class GoveeStudioCoordinator:
         self._listeners: list[Callable[[], None]] = []
         self._device_listeners: list[Callable[[], None]] = []
         self._anim_task: asyncio.Task[None] | None = None
+        self._keepalive_task: asyncio.Task[None] | None = None
         self.playback: dict[str, Any] | None = None
 
     def register_listener(self, cb: Callable[[], None]) -> Callable[[], None]:
@@ -173,12 +174,35 @@ class GoveeStudioCoordinator:
                 return
 
     async def async_setup(self) -> None:
-        """Load persistent storage and bind UDP discovery listener."""
+        """Load persistent storage, bind UDP discovery listener, and start Razer keepalive."""
         self.data = await self._store.async_load()
         await self.lan.start()
+        if self._keepalive_task is None or self._keepalive_task.done():
+            self._keepalive_task = self.hass.async_create_task(self._razer_keepalive_loop())
+
+    async def _razer_keepalive_loop(self) -> None:
+        """Refresh static Razer/DreamView frames every 20s so fixtures never exit dual-zone mode."""
+        try:
+            while True:
+                await asyncio.sleep(RAZER_KEEPALIVE_SECONDS)
+                animating = set((self.playback or {}).get("target_device_ids") or [])
+                for dev in list(self.data["devices"]):
+                    if dev["id"] in animating:
+                        continue
+                    if dev.get("protocol_mode") == "razer" and dev.get("lan_enabled") and dev.get("power"):
+                        await self.lan.send_razer_keepalive(dev)
+        except asyncio.CancelledError:
+            pass
 
     async def async_shutdown(self) -> None:
-        """Stop active animations and close UDP sockets."""
+        """Stop active animations, keepalive loop, and close UDP sockets."""
+        if self._keepalive_task and not self._keepalive_task.done():
+            self._keepalive_task.cancel()
+            try:
+                await self._keepalive_task
+            except asyncio.CancelledError:
+                pass
+        self._keepalive_task = None
         await self.async_stop_animation()
         self.lan.stop()
 
@@ -292,11 +316,17 @@ class GoveeStudioCoordinator:
         }
 
     async def async_test_device(self, device_id: str) -> dict[str, Any]:
-        """Send an immediate official LAN test packet sequence to confirm connectivity."""
+        """Send an immediate LAN test matching the device's active mode."""
         dev = self.get_device(device_id)
         if not dev:
             raise KeyError("Device not found")
-        res = await self.lan.test_device(str(dev["ip"]), int(dev.get("port", COMMAND_PORT)))
+        res = await self.lan.test_device(
+            str(dev["ip"]),
+            int(dev.get("port", COMMAND_PORT)),
+            protocol_mode=str(dev.get("protocol_mode", "standard")),
+            main_zone_position=str(dev.get("main_zone_position", "last")),
+            segment_count=int(dev.get("segment_count", 13)),
+        )
         return {**res, "lan_status": self.lan.get_status()}
 
     async def async_add_device(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -306,6 +336,7 @@ class GoveeStudioCoordinator:
         layout = payload.get("layout_type", "ceiling_ring_main")
         seg_count = 1 if layout == "bulb" else max(1, min(40, int(payload.get("segment_count", 13 if layout == "ceiling_ring_main" else 10))))
         main_color = str(payload.get("main_color", "#FFB86C"))
+        default_proto = "razer" if layout == "ceiling_ring_main" else "standard"
         dev = {
             "id": payload.get("id") or f"govee_{uuid.uuid4().hex[:6]}",
             "name": str(payload.get("name") or f"Govee ({ip.split('.')[-1]})").strip(),
@@ -317,10 +348,14 @@ class GoveeStudioCoordinator:
             "layout_type": layout,
             "segment_count": seg_count,
             "lan_enabled": bool(payload.get("lan_enabled", True)),
-            "protocol_mode": payload.get("protocol_mode") or "standard",
+            "protocol_mode": payload.get("protocol_mode") or default_proto,
+            "main_zone_position": payload.get("main_zone_position") or "last",
+            "razer_gradient": bool(payload.get("razer_gradient", True)),
             "power": True,
-            "brightness": 80,
-            "ring_brightness": 80,
+            "ring_power": True,
+            "main_power": True,
+            "brightness": 100,
+            "ring_brightness": 100,
             "main_brightness": 80,
             "segments": [main_color] * seg_count,
             "main_color": main_color,
@@ -364,7 +399,15 @@ class GoveeStudioCoordinator:
         changed_keys: set[str] = set()
         prev_segments = list(dev.get("segments") or [])
 
-        for key in ("power", "brightness", "ring_brightness", "main_brightness", "main_color"):
+        for key in (
+            "power",
+            "ring_power",
+            "main_power",
+            "brightness",
+            "ring_brightness",
+            "main_brightness",
+            "main_color",
+        ):
             if key in patch:
                 if dev.get(key) != patch[key]:
                     changed_keys.add(key)
@@ -377,18 +420,29 @@ class GoveeStudioCoordinator:
             if new_segs != prev_segments:
                 changed_keys.add("segments")
             dev["segments"] = new_segs
-            # Switching to explicit RGB clears Kelvin white mode
             if "color_temp_kelvin" not in patch:
                 dev["color_temp_kelvin"] = None
         if "main_color" in patch and "color_temp_kelvin" not in patch:
             dev["color_temp_kelvin"] = None
 
-        for meta_key in ("name", "room", "sku", "ip", "port", "layout_type", "protocol_mode", "lan_enabled", "segment_count"):
+        for meta_key in (
+            "name",
+            "room",
+            "sku",
+            "ip",
+            "port",
+            "layout_type",
+            "protocol_mode",
+            "lan_enabled",
+            "segment_count",
+            "main_zone_position",
+            "razer_gradient",
+        ):
             if meta_key in patch:
                 if meta_key == "ip" and not is_valid_ipv4(str(patch["ip"])):
                     raise ValueError("Invalid IPv4 address")
-                if meta_key == "protocol_mode" and dev.get(meta_key) != patch[meta_key]:
-                    changed_keys.add("protocol_mode")
+                if meta_key in ("protocol_mode", "main_zone_position", "razer_gradient") and dev.get(meta_key) != patch[meta_key]:
+                    changed_keys.add(meta_key)
                 dev[meta_key] = patch[meta_key]
         if "segment_count" in patch:
             dev["segment_count"] = max(1, min(40, int(dev["segment_count"])))
@@ -396,9 +450,10 @@ class GoveeStudioCoordinator:
         if any(k in patch for k in ("segments", "main_color", "color_temp_kelvin")):
             dev["active_preset_id"] = None
 
-        # Only transmit hardware commands if control keys were present in the patch
         control_keys = {
             "power",
+            "ring_power",
+            "main_power",
             "brightness",
             "ring_brightness",
             "main_brightness",
@@ -406,6 +461,8 @@ class GoveeStudioCoordinator:
             "segments",
             "color_temp_kelvin",
             "protocol_mode",
+            "main_zone_position",
+            "razer_gradient",
         }
         if set(patch.keys()) & control_keys:
             await self.lan.apply_device_state(
@@ -436,7 +493,9 @@ class GoveeStudioCoordinator:
             dev["main_color"] = preset.get("main_color", "#FFB86C")
             dev["ring_brightness"] = int(preset.get("ring_brightness", 80))
             dev["main_brightness"] = int(preset.get("main_brightness", 80))
-            dev["brightness"] = max(dev["ring_brightness"], dev["main_brightness"])
+            dev["ring_power"] = bool(preset.get("ring_power", dev["ring_brightness"] > 0))
+            dev["main_power"] = bool(preset.get("main_power", dev["main_brightness"] > 0))
+            dev["brightness"] = max(dev["ring_brightness"], dev["main_brightness"], 1)
             dev["active_preset_id"] = preset["id"]
             dev["active_animation_id"] = None
             await self.lan.apply_device_state(dev, force_all=True)
@@ -477,6 +536,7 @@ class GoveeStudioCoordinator:
         fps = max(1, min(20, int(anim.get("fps") or self.default_fps)))
         duration_ms = max(500, int(anim.get("duration_ms", 6000)))
         loop = bool(anim.get("loop", True))
+        ring_only = bool(anim.get("ring_only", False))
         self.playback = {
             "animation_id": anim["id"],
             "animation_name": anim["name"],
@@ -484,12 +544,14 @@ class GoveeStudioCoordinator:
             "fps": fps,
             "duration_ms": duration_ms,
             "loop": loop,
+            "ring_only": ring_only,
             "progress_ms": 0,
         }
         for d_id in valid:
             dev = self.get_device(d_id)
             if dev:
                 dev["power"] = True
+                dev["ring_power"] = True
                 dev["active_animation_id"] = anim["id"]
 
         async def _runner() -> None:
@@ -509,13 +571,16 @@ class GoveeStudioCoordinator:
                         frame = sample_animation(anim, progress, int(dev["segment_count"]))
                         dev["color_temp_kelvin"] = None
                         dev["segments"] = frame["ring_colors"]
-                        dev["main_color"] = frame["main_color"]
-                        dev["ring_brightness"] = frame["ring_brightness"]
-                        dev["main_brightness"] = frame["main_brightness"]
-                        dev["brightness"] = max(frame["ring_brightness"], frame["main_brightness"])
+                        changed = {"segments"}
+                        if not ring_only:
+                            dev["main_color"] = frame["main_color"]
+                            dev["ring_brightness"] = frame["ring_brightness"]
+                            dev["main_brightness"] = frame["main_brightness"]
+                            dev["brightness"] = max(frame["ring_brightness"], frame["main_brightness"], 1)
+                            changed |= {"main_color", "ring_brightness", "main_brightness", "brightness"}
                         await self.lan.apply_device_state(
                             dev,
-                            changed_keys={"segments", "main_color", "ring_brightness", "main_brightness", "brightness"},
+                            changed_keys=changed,
                             is_animation_frame=True,
                         )
                     self._notify_listeners()

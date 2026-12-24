@@ -11,6 +11,7 @@ from homeassistant.helpers.storage import Store
 from .const import (
     DEFAULT_AURORA_RING,
     DEFAULT_OCEAN_RING,
+    DEFAULT_RAINBOW_RING,
     DEFAULT_SUNSET_RING,
     STORAGE_KEY,
     STORAGE_VERSION,
@@ -97,8 +98,53 @@ def default_store_data() -> dict[str, Any]:
                 "is_favorite": True,
                 "created_at": _now_iso(),
             },
+            {
+                "id": "preset_rainbow_halo",
+                "name": "Rainbow Halo (Main Off)",
+                "description": "Full 13-segment rainbow outer ring with the center panel completely off.",
+                "category": "static",
+                "layout_type": "ceiling_ring_main",
+                "ring_colors": list(DEFAULT_RAINBOW_RING),
+                "main_color": "#FFB86C",
+                "ring_brightness": 100,
+                "main_brightness": 0,
+                "main_power": False,
+                "ring_power": True,
+                "is_favorite": True,
+                "created_at": _now_iso(),
+            },
         ],
         "animations": [
+            {
+                "id": "anim_rainbow_spin",
+                "name": "Rainbow Ring Spin",
+                "description": "Smooth full-spectrum rainbow orbiting the H60A1 outer ring while your middle panel stays exactly how you set it.",
+                "duration_ms": 5000,
+                "fps": 12,
+                "loop": True,
+                "ring_only": True,
+                "interpolation": "wave",
+                "target_layout": "ceiling_ring_main",
+                "keyframes": [
+                    {
+                        "id": "kf_rb_1",
+                        "time_ms": 0,
+                        "ring_colors": list(DEFAULT_RAINBOW_RING),
+                        "main_color": "#FFB86C",
+                        "ring_brightness": 100,
+                        "main_brightness": 0,
+                    },
+                    {
+                        "id": "kf_rb_2",
+                        "time_ms": 2500,
+                        "ring_colors": list(DEFAULT_RAINBOW_RING[6:] + DEFAULT_RAINBOW_RING[:6]),
+                        "main_color": "#FFB86C",
+                        "ring_brightness": 100,
+                        "main_brightness": 0,
+                    },
+                ],
+                "created_at": _now_iso(),
+            },
             {
                 "id": "anim_sunset_chase",
                 "name": "Sunset Ring Chase",
@@ -215,6 +261,22 @@ class GoveeStudioStore:
         ]
         if len(cleaned) != len(original_devices):
             data["devices"] = cleaned
+            await self._store.async_save(data)
+
+        # Ensure upgraded installs receive the Rainbow Ring Spin animation & Rainbow Halo preset
+        mutated = False
+        defaults = default_store_data()
+        existing_anim_ids = {a.get("id") for a in data.get("animations", [])}
+        if "anim_rainbow_spin" not in existing_anim_ids:
+            rb_anim = next(a for a in defaults["animations"] if a["id"] == "anim_rainbow_spin")
+            data.setdefault("animations", []).insert(0, rb_anim)
+            mutated = True
+        existing_preset_ids = {p.get("id") for p in data.get("presets", [])}
+        if "preset_rainbow_halo" not in existing_preset_ids:
+            rb_preset = next(p for p in defaults["presets"] if p["id"] == "preset_rainbow_halo")
+            data.setdefault("presets", []).insert(0, rb_preset)
+            mutated = True
+        if mutated:
             await self._store.async_save(data)
         return data
 

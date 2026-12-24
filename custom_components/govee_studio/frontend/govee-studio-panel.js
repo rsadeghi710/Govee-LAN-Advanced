@@ -1,4 +1,4 @@
-/* Govee Studio — Native Home Assistant Custom Sidebar Panel (v1.3.0) */
+/* Govee Studio — Native Home Assistant Custom Sidebar Panel (v1.4.0) */
 
 const WARM_WHITES = [
   { k: '2.2k', name: 'Candlelight', hex: '#FF9338' },
@@ -8,6 +8,12 @@ const WARM_WHITES = [
   { k: '3.5k', name: 'Neutral', hex: '#FFDDB0' },
   { k: '4.0k', name: 'Crisp', hex: '#FFECD2' },
   { k: '5.0k', name: 'Daylight', hex: '#FFF6E8' },
+];
+
+const RAINBOW_RING = [
+  '#FF0080', '#FF00FF', '#9D00FF', '#4B00FF', '#0066FF',
+  '#00CCFF', '#00FFCC', '#00FF66', '#80FF00', '#FFEE00',
+  '#FF9900', '#FF3300', '#FF0040',
 ];
 
 function esc(value) {
@@ -317,6 +323,9 @@ class GoveeStudioPanel extends HTMLElement {
     const segs = dev.segments || [];
     const count = segs.length || 13;
 
+    const ringOn = dev.power && dev.ring_power !== false;
+    const mainOn = dev.power && dev.main_power !== false;
+    const isSpinning = this._playback && this._playback.target_device_ids?.includes(dev.id);
     let visualizer = '';
     if (isDual) {
       const step = 360 / count;
@@ -324,7 +333,7 @@ class GoveeStudioPanel extends HTMLElement {
       const paths = segs.map((c, i) => {
         const sel = this._selectedSegs.includes(i);
         return `<path data-seg="${i}" d="${arcPath(160, 160, 102, 134, i * step + gap / 2, (i + 1) * step - gap / 2)}"
-          fill="${dev.power ? esc(c) : '#334155'}" fill-opacity="${dev.power ? Math.max(0.25, dev.ring_brightness / 100) : 0.4}"
+          fill="${ringOn ? esc(c) : '#1e293b'}" fill-opacity="${ringOn ? Math.max(0.28, dev.ring_brightness / 100) : 0.45}"
           stroke="${sel ? '#03A9F4' : 'rgba(15,23,42,0.5)'}" stroke-width="${sel ? 3 : 1}" style="cursor:pointer"/>`;
       }).join('');
       visualizer = `
@@ -332,15 +341,15 @@ class GoveeStudioPanel extends HTMLElement {
           <circle cx="160" cy="160" r="142" fill="#0f172a" stroke="#334155" stroke-width="2"/>
           ${paths}
           <circle data-main="1" cx="160" cy="160" r="88"
-            fill="${dev.power ? esc(dev.main_color) : '#334155'}"
-            fill-opacity="${dev.power ? Math.max(0.25, dev.main_brightness / 100) : 0.4}"
-            stroke="${this._mainSel ? '#03A9F4' : 'rgba(15,23,42,0.5)'}" stroke-width="${this._mainSel ? 3.5 : 1.5}" style="cursor:pointer"/>
-          <text x="160" y="156" text-anchor="middle" font-size="11" font-weight="600" fill="rgba(15,23,42,0.75)" pointer-events="none">MAIN PANEL</text>
-          <text x="160" y="174" text-anchor="middle" font-size="12" class="mono" fill="rgba(15,23,42,0.85)" pointer-events="none">${dev.power ? `${dev.main_brightness}% · ${esc(dev.main_color)}` : 'OFF'}</text>
+            fill="${mainOn ? esc(dev.main_color) : '#1e293b'}"
+            fill-opacity="${mainOn ? Math.max(0.28, dev.main_brightness / 100) : 0.9}"
+            stroke="${this._mainSel ? '#03A9F4' : 'rgba(148,163,184,0.35)'}" stroke-width="${this._mainSel ? 3.5 : 1.5}" style="cursor:pointer"/>
+          <text x="160" y="156" text-anchor="middle" font-size="11" font-weight="600" fill="${mainOn ? 'rgba(15,23,42,0.75)' : '#94a3b8'}" pointer-events="none">MAIN PANEL</text>
+          <text x="160" y="174" text-anchor="middle" font-size="12" class="mono" fill="${mainOn ? 'rgba(15,23,42,0.85)' : '#64748b'}" pointer-events="none">${mainOn ? `${dev.main_brightness}% · ${esc(dev.main_color)}` : 'OFF'}</text>
         </svg>`;
     } else {
       visualizer = `<div class="strip-segs">${segs.map((c, i) =>
-        `<button class="strip-seg ${this._selectedSegs.includes(i) ? 'sel' : ''}" data-seg="${i}" style="background:${dev.power ? esc(c) : '#334155'}"></button>`
+        `<button class="strip-seg ${this._selectedSegs.includes(i) ? 'sel' : ''}" data-seg="${i}" style="background:${ringOn ? esc(c) : '#334155'}"></button>`
       ).join('')}</div>`;
     }
 
@@ -349,6 +358,11 @@ class GoveeStudioPanel extends HTMLElement {
         <div class="warn row between">
           <span><strong>LAN Control is switched OFF</strong> for ${esc(dev.name)} — changes won't be sent to ${esc(dev.ip)}.</span>
           <button class="btn warnbtn" id="enable-lan-now">Turn LAN On</button>
+        </div>` : ''}
+      ${isDual && dev.lan_enabled && dev.protocol_mode !== 'razer' ? `
+        <div class="warn row between">
+          <span><strong>Enable Dual-Zone (Razer) Mode</strong> to spin the rainbow outer ring independently while keeping the middle panel off or warm white.</span>
+          <button class="btn warnbtn" id="switch-razer-now">Switch to Dual-Zone</button>
         </div>` : ''}
       <div class="row between" style="margin-bottom:12px">
         <div class="row">
@@ -365,7 +379,7 @@ class GoveeStudioPanel extends HTMLElement {
           <div class="row between">
             <div>
               <div style="font-size:16px;font-weight:600">${esc(dev.name)}</div>
-              <div class="muted mono">${esc(dev.sku)} · ${esc(dev.ip)}:${dev.port} · ${esc(dev.protocol_mode)} · ${dev.lan_enabled ? 'LAN On' : 'LAN Off'}</div>
+              <div class="muted mono">${esc(dev.sku)} · ${esc(dev.ip)}:${dev.port} · ${dev.protocol_mode === 'razer' ? 'Dual-Zone Razer' : esc(dev.protocol_mode)} · ${dev.lan_enabled ? 'LAN On' : 'LAN Off'}</div>
             </div>
             <div class="row">
               <button class="btn" data-test-dev="${esc(dev.id)}">Test</button>
@@ -373,9 +387,22 @@ class GoveeStudioPanel extends HTMLElement {
             </div>
           </div>
           <div class="stage">${visualizer}</div>
+          ${isDual ? `
+          <div class="row between" style="margin-bottom:10px">
+            <div class="row">
+              <button class="btn ${ringOn ? 'active' : ''}" id="toggle-ring-power">Ring: ${ringOn ? 'On' : 'Off'}</button>
+              <button class="btn ${mainOn ? 'active' : ''}" id="toggle-main-power">Main: ${mainOn ? 'On' : 'Off'}</button>
+            </div>
+            <div class="row">
+              <button class="btn" id="op-rainbow">Rainbow Ring</button>
+              ${isSpinning
+                ? `<button class="btn active" id="stop-anim-inline">Stop Spin</button>`
+                : `<button class="btn primary" id="spin-rainbow">Spin Rainbow</button>`}
+            </div>
+          </div>` : ''}
           <div class="row" style="margin-bottom:8px">
-            <button class="btn" id="sel-ring">${isDual ? 'Ring' : 'All'}</button>
-            ${isDual ? `<button class="btn" id="sel-main">Main Light</button><button class="btn" id="sel-all">All Zones</button>` : ''}
+            <button class="btn" id="sel-ring">${isDual ? 'Select Ring' : 'All'}</button>
+            ${isDual ? `<button class="btn" id="sel-main">Select Main</button><button class="btn" id="sel-all">All Zones</button>` : ''}
             <button class="btn" id="op-gradient">Gradient</button>
             <button class="btn" id="op-rotate">Rotate</button>
             <button class="btn" id="op-mirror">Mirror</button>
@@ -404,13 +431,14 @@ class GoveeStudioPanel extends HTMLElement {
           <div class="ww-grid">
             ${WARM_WHITES.map((w) => `<button class="ww" data-ww="${w.hex}" title="${w.name}"><span class="ww-chip" style="background:${w.hex}"></span><span class="mono">${w.k}</span></button>`).join('')}
           </div>
-          ${isDual && dev.protocol_mode === 'standard' ? `<div class="muted" style="margin-top:10px;line-height:1.45">Standard LAN sends one color to the whole fixture. Switch to <strong>ptReal</strong> or <strong>Razer</strong> under <strong>Devices</strong> to test per-segment packets on your firmware.</div>` : ''}
+          ${isDual && dev.protocol_mode === 'razer' ? `<div class="muted" style="margin-top:10px;line-height:1.45">Dual-Zone active — change the <strong>Main Panel</strong> color or turn it <strong>Off</strong> anytime while the ring spins.</div>` : ''}
+          ${isDual && dev.protocol_mode === 'standard' ? `<div class="muted" style="margin-top:10px;line-height:1.45">Standard LAN only sends one color to the whole fixture. Switch to <strong>Dual-Zone (Razer)</strong> above for independent ring & middle control.</div>` : ''}
           <div class="muted" style="margin-top:16px;font-weight:600">Quick Presets</div>
           <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
-            ${this._presets.slice(0, 5).map((p) => `
+            ${this._presets.slice(0, 6).map((p) => `
               <button class="btn row between" data-apply-preset="${esc(p.id)}" style="width:100%;text-align:left">
-                <span class="row">${thumbSvg(p.ring_colors, p.main_color, 30)}<span>${esc(p.name)}</span></span>
-                <span class="muted mono">R:${p.ring_brightness}% M:${p.main_brightness}%</span>
+                <span class="row">${thumbSvg(p.ring_colors, p.main_power === false ? '#1e293b' : p.main_color, 30)}<span>${esc(p.name)}</span></span>
+                <span class="muted mono">R:${p.ring_power === false ? 'OFF' : `${p.ring_brightness}%`} M:${p.main_power === false ? 'OFF' : `${p.main_brightness}%`}</span>
               </button>`).join('')}
           </div>
         </div>
@@ -467,6 +495,10 @@ class GoveeStudioPanel extends HTMLElement {
             </select>
           </label>
         </div>
+        <label class="row" style="margin-bottom:14px;cursor:pointer;font-size:12px">
+          <input type="checkbox" id="anim-ring-only" ${anim.ring_only ? 'checked' : ''}/>
+          <span><strong>Ring Only</strong> — keep the Main Panel color & ON/OFF completely independent while animating</span>
+        </label>
         <div class="muted" style="margin-bottom:8px">Keyframes</div>
         <div class="row" style="margin-bottom:14px">
           ${anim.keyframes.map((k, idx) => `
@@ -517,9 +549,9 @@ class GoveeStudioPanel extends HTMLElement {
             </label>
             <label><span class="muted">Protocol</span>
               <select id="nd-proto">
-                <option value="standard">Standard JSON (Reliable)</option>
-                <option value="ptReal">ptReal (Segments)</option>
-                <option value="razer">Razer Stream</option>
+                <option value="razer" selected>Razer / DreamView (Dual-Zone Ring + Main)</option>
+                <option value="standard">Standard JSON (Single Color)</option>
+                <option value="ptReal">ptReal (Experimental Segments)</option>
               </select>
             </label>
           </div>
@@ -537,7 +569,7 @@ class GoveeStudioPanel extends HTMLElement {
               <div class="dev-row">
                 <div class="row between">
                   <div class="row">
-                    ${thumbSvg(d.segments, d.main_color, 36)}
+                    ${thumbSvg(d.segments, d.main_power === false ? '#1e293b' : d.main_color, 36)}
                     <div>
                       <div style="font-weight:600;font-size:14px">${esc(d.name)}</div>
                       <div class="muted mono">${esc(d.sku)} · ${esc(d.ip)}:${d.port} · ${d.segment_count} segs</div>
@@ -551,9 +583,9 @@ class GoveeStudioPanel extends HTMLElement {
                 </div>
                 <div class="row between">
                   <select data-proto="${esc(d.id)}" style="width:auto">
-                    <option value="standard" ${d.protocol_mode === 'standard' ? 'selected' : ''}>Standard JSON (Power/Bright/Color)</option>
+                    <option value="razer" ${d.protocol_mode === 'razer' ? 'selected' : ''}>Dual-Zone Razer / DreamView (Recommended)</option>
+                    <option value="standard" ${d.protocol_mode === 'standard' ? 'selected' : ''}>Standard JSON (Single Color)</option>
                     <option value="ptReal" ${d.protocol_mode === 'ptReal' ? 'selected' : ''}>ptReal (Experimental Segments)</option>
-                    <option value="razer" ${d.protocol_mode === 'razer' ? 'selected' : ''}>Razer Stream (UDP)</option>
                   </select>
                   <button class="btn danger" data-del-dev="${esc(d.id)}">Remove</button>
                 </div>
@@ -563,6 +595,12 @@ class GoveeStudioPanel extends HTMLElement {
                     <label><span class="muted">IP Address</span><input type="text" data-ed-ip="${esc(d.id)}" value="${esc(d.ip)}"/></label>
                     <label><span class="muted">SKU</span><input type="text" data-ed-sku="${esc(d.id)}" value="${esc(d.sku)}"/></label>
                     <label><span class="muted">Segments</span><input type="number" min="1" max="40" data-ed-segs="${esc(d.id)}" value="${d.segment_count}"/></label>
+                    <label><span class="muted">Main Zone Order</span>
+                      <select data-ed-pos="${esc(d.id)}">
+                        <option value="last" ${(d.main_zone_position || 'last') === 'last' ? 'selected' : ''}>Last (H60A1 default)</option>
+                        <option value="first" ${d.main_zone_position === 'first' ? 'selected' : ''}>First (alternate)</option>
+                      </select>
+                    </label>
                     <div style="display:flex;align-items:flex-end">
                       <button class="btn primary" data-save-edit="${esc(d.id)}">Save Changes</button>
                     </div>
@@ -643,6 +681,13 @@ class GoveeStudioPanel extends HTMLElement {
       const d = this._activeDevice();
       if (d) this._pushState([d.id], { lan_enabled: true });
     });
+    sr.querySelector('#switch-razer-now')?.addEventListener('click', () => {
+      const d = this._activeDevice();
+      if (d) {
+        this._pushState([d.id], { protocol_mode: 'razer', lan_enabled: true });
+        this._notify('Switched to Dual-Zone Razer mode — Ring & Main are now independent!');
+      }
+    });
 
     sr.querySelectorAll('[data-pick-dev]').forEach((el) =>
       el.addEventListener('click', () => {
@@ -662,6 +707,48 @@ class GoveeStudioPanel extends HTMLElement {
       const d = this._activeDevice();
       if (d) this._pushState(this._targetIds(), { power: !d.power });
     });
+    sr.querySelector('#toggle-ring-power')?.addEventListener('click', () => {
+      const d = this._activeDevice();
+      if (d) {
+        const next = d.ring_power === false;
+        this._pushState(this._targetIds(), { power: true, ring_power: next });
+      }
+    });
+    sr.querySelector('#toggle-main-power')?.addEventListener('click', () => {
+      const d = this._activeDevice();
+      if (d) {
+        const next = d.main_power === false;
+        this._pushState(this._targetIds(), { power: true, main_power: next });
+      }
+    });
+    sr.querySelector('#op-rainbow')?.addEventListener('click', () => {
+      const d = this._activeDevice();
+      if (!d) return;
+      const segs = Array.from({ length: d.segment_count || 13 }, (_, i) => RAINBOW_RING[i % RAINBOW_RING.length]);
+      this._pushState(this._targetIds(), { power: true, ring_power: true, segments: segs });
+    });
+    sr.querySelector('#spin-rainbow')?.addEventListener('click', async () => {
+      const d = this._activeDevice();
+      if (!d) return;
+      const anim = this._animations.find((a) => a.id === 'anim_rainbow_spin') || this._animations[0];
+      if (!anim) return;
+      try {
+        if (d.protocol_mode !== 'razer') {
+          await this._api('PUT', `devices/${d.id}`, { protocol_mode: 'razer', lan_enabled: true });
+          d.protocol_mode = 'razer';
+        }
+        const res = await this._api('POST', `animations/${anim.id}/play`, { device_ids: this._targetIds() });
+        this._playback = res.playback;
+        this._notify(`Spinning "${anim.name}" — middle panel stays independent!`);
+      } catch (err) {
+        this._notify(`Failed: ${err?.message || err}`);
+      }
+    });
+    sr.querySelector('#stop-anim-inline')?.addEventListener('click', async () => {
+      await this._api('POST', 'animations/stop', {});
+      this._playback = null;
+      this._notify('Stopped animation');
+    });
     sr.querySelectorAll('[data-test-dev]').forEach((el) =>
       el.addEventListener('click', async () => {
         try {
@@ -669,7 +756,9 @@ class GoveeStudioPanel extends HTMLElement {
           if (res?.lan_status) this._lanStatus = res.lan_status;
           this._notify(
             res.sent
-              ? `Sent test UDP command to ${res.target} — light should flash sky blue.`
+              ? res.mode === 'razer'
+                ? `Sent Dual-Zone test to ${res.target} — ring should show rainbow with middle OFF.`
+                : `Sent test UDP command to ${res.target} — light should flash sky blue.`
               : `Test failed: ${res.error || 'socket unavailable'}`
           );
         } catch (err) {
@@ -779,6 +868,8 @@ class GoveeStudioPanel extends HTMLElement {
         main_color: d.main_color,
         ring_brightness: d.ring_brightness,
         main_brightness: d.main_brightness,
+        ring_power: d.ring_power !== false,
+        main_power: d.main_power !== false,
       });
       this._presets.unshift(created);
       this._notify(`Saved preset "${name}"`);
@@ -858,7 +949,8 @@ class GoveeStudioPanel extends HTMLElement {
       a.name = sr.querySelector('#anim-name')?.value || a.name;
       a.duration_ms = Math.max(1000, Math.round(Number(sr.querySelector('#anim-dur')?.value || 6) * 1000));
       a.fps = Number(sr.querySelector('#anim-fps')?.value || 8);
-      a.interpolation = sr.querySelector('#anim-interp')?.value || 'ease';
+      a.interpolation = sr.querySelector('#anim-interp')?.value || 'wave';
+      a.ring_only = Boolean(sr.querySelector('#anim-ring-only')?.checked);
       await this._api('POST', 'animations', a);
       this._notify(`Saved "${a.name}"`);
     });
@@ -917,8 +1009,9 @@ class GoveeStudioPanel extends HTMLElement {
         const ip = sr.querySelector(`[data-ed-ip="${id}"]`)?.value;
         const sku = sr.querySelector(`[data-ed-sku="${id}"]`)?.value;
         const segment_count = Number(sr.querySelector(`[data-ed-segs="${id}"]`)?.value || 13);
+        const main_zone_position = sr.querySelector(`[data-ed-pos="${id}"]`)?.value || 'last';
         try {
-          const res = await this._api('PUT', `devices/${id}`, { name, ip, sku, segment_count });
+          const res = await this._api('PUT', `devices/${id}`, { name, ip, sku, segment_count, main_zone_position });
           const dev = this._devices.find((d) => d.id === id);
           if (dev) Object.assign(dev, res.device || res);
           this._editingDevId = '';

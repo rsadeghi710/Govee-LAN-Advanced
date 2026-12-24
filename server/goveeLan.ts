@@ -77,13 +77,22 @@ export function encodePtRealSegmentPacket(
   return packets;
 }
 
+const RAZER_ENABLE_PT = 'uwABsQEK'; // BB 00 01 B1 01 0A
+
 /**
- * Builds a Govee Razer Chroma real-time streaming packet (0xBB 0x00 header)
- * for smooth low-latency local UDP segment updates.
+ * Builds a Govee Razer/DreamView 0xB0 streaming packet (length = 2 + count * 3).
  */
-export function encodeRazerPacket(colors: string[]): string {
+export function encodeRazerPacket(colors: string[], gradient = true): string {
   const count = Math.min(colors.length, 40);
-  const payload: number[] = [0xbb, 0x00, 1 + count * 3, 0xb0, 0x00, count];
+  const length = 2 + count * 3;
+  const payload: number[] = [
+    0xbb,
+    (length >> 8) & 0xff,
+    length & 0xff,
+    0xb0,
+    gradient ? 0x01 : 0x00,
+    count,
+  ];
   for (let i = 0; i < count; i++) {
     const { r, g, b } = hexToRgb(colors[i]);
     payload.push(r, g, b);
@@ -327,11 +336,15 @@ export class GoveeLanEngine {
         device.layoutType === 'ceiling_ring_main'
           ? [...device.segments, device.mainColor]
           : device.segments;
-      const packet = encodeRazerPacket(combined);
+      await this.sendRaw(device.ip, device.port, {
+        msg: { cmd: 'razer', data: { pt: RAZER_ENABLE_PT } },
+      });
+      await new Promise((res) => setTimeout(res, 90));
+      const packet = encodeRazerPacket(combined, true);
       const ok = await this.sendRaw(device.ip, device.port, {
         msg: { cmd: 'razer', data: { pt: packet } },
       });
-      return { sent: ok, packetsSent: ok ? 1 : 0, protocol: 'razer' };
+      return { sent: ok, packetsSent: ok ? 2 : 0, protocol: 'razer' };
     }
 
     // Default: ptReal grouped segment packet dispatch with pacing
