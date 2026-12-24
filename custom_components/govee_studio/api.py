@@ -35,10 +35,7 @@ class GoveeStudioBootstrapView(HomeAssistantView):
                 "animations": coord.data["animations"],
                 "warm_whites": WARM_WHITE_SWATCHES,
                 "playback": coord.playback,
-                "lan_status": {
-                    "available": coord.lan.available,
-                    "last_error": coord.lan.last_error,
-                },
+                "lan_status": coord.lan.get_status(),
             }
         )
 
@@ -76,7 +73,7 @@ class GoveeStudioDeviceDetailView(HomeAssistantView):
             return self.json({"error": "Device not found"}, status_code=404)
         except ValueError as err:
             return self.json({"error": str(err)}, status_code=400)
-        return self.json(dev)
+        return self.json({"device": dev, "lan_status": coord.lan.get_status(), **dev})
 
     async def delete(self, request, device_id: str):
         coord = _get_coordinator(request.app["hass"])
@@ -86,6 +83,20 @@ class GoveeStudioDeviceDetailView(HomeAssistantView):
             return self.json({"error": "Device not found"}, status_code=404)
         await coord.async_save()
         return self.json({"deleted": True})
+
+
+class GoveeStudioDeviceTestView(HomeAssistantView):
+    url = "/api/govee_studio/devices/{device_id}/test"
+    name = "api:govee_studio:device_test"
+    requires_auth = True
+
+    async def post(self, request, device_id: str):
+        coord = _get_coordinator(request.app["hass"])
+        try:
+            res = await coord.async_test_device(device_id)
+        except KeyError:
+            return self.json({"error": "Device not found"}, status_code=404)
+        return self.json(res)
 
 
 class GoveeStudioScanView(HomeAssistantView):
@@ -215,6 +226,7 @@ def async_register_views(hass: HomeAssistant) -> None:
         GoveeStudioBootstrapView,
         GoveeStudioDevicesView,
         GoveeStudioDeviceDetailView,
+        GoveeStudioDeviceTestView,
         GoveeStudioScanView,
         GoveeStudioPresetsView,
         GoveeStudioPresetApplyView,

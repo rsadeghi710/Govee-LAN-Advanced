@@ -181,28 +181,77 @@ class GoveeStudioCoordinator:
         effects.extend(f"Anim: {a['name']}" for a in self.data["animations"])
         return effects
 
+    def _resolve_ha_friendly_name(self, mac: str, sku: str, ip: str) -> str:
+        """Pull the user's real device name from Home Assistant's device registry if available."""
+        try:
+            from homeassistant.helpers import device_registry as dr
+
+            reg = dr.async_get(self.hass)
+            mac_clean = (mac or "").upper().replace(":", "")
+            for entry in reg.devices.values():
+                # Skip our own integration entries
+                if any(id_tuple[0] == "govee_studio" for id_tuple in entry.identifiers):
+                    continue
+                haystack = " ".join(
+                    str(v).upper().replace(":", "")
+                    for t in entry.identifiers
+                    for v in t
+                ) + " " + " ".join(
+                    str(v).upper().replace(":", "")
+                    for t in entry.connections
+                    for v in t
+                )
+                if mac_clean and mac_clean in haystack:
+                    return entry.name_by_user or entry.name or f"{sku} ({ip.split('.')[-1]})"
+        except Exception:
+            pass
+        return f"{sku} ({ip.split('.')[-1]})"
+
     async def async_scan_lan(self) -> dict[str, Any]:
-        """Scan local LAN via UDP multicast and add newly discovered fixtures."""
-        discovered = await self.lan.scan(timeout=1.6)
+        """Scan local LAN via UDP multicast/broadcast and add newly discovered fixtures."""
+        discovered = await self.lan.scan(timeout=2.4)
         added = 0
+        updated = 0
         for item in discovered:
-            if any(d["ip"] == item["ip"] for d in self.data["devices"]):
-                continue
+            mac = str(item.get("device") or "")
+            ip = str(item["ip"])
             sku = str(item.get("sku") or "GOVEE").upper()
+            friendly = self._resolve_ha_friendly_name(mac, sku, ip)
+
+            # Match by MAC first (handles DHCP IP changes), then by IP
+            existing = next(
+                (
+                    d
+                    for d in self.data["devices"]
+                    if (mac and d.get("mac") == mac) or d.get("ip") == ip
+                ),
+                None,
+            )
+            if existing:
+                existing["ip"] = ip
+                existing["sku"] = sku
+                if mac:
+                    existing["mac"] = mac
+                existing["online"] = True
+                existing["last_seen"] = _now_iso()
+                updated += 1
+                continue
+
             is_h60a1 = "H60A1" in sku
             seg_count = 13 if is_h60a1 else 10
             self.data["devices"].append(
                 {
                     "id": f"govee_{uuid.uuid4().hex[:6]}",
-                    "name": f"{sku} ({item['ip'].split('.')[-1]})",
+                    "name": friendly,
+                    "mac": mac,
                     "sku": sku,
-                    "room": "Discovered",
-                    "ip": item["ip"],
+                    "room": "",
+                    "ip": ip,
                     "port": COMMAND_PORT,
                     "layout_type": "ceiling_ring_main" if is_h60a1 else "strip",
                     "segment_count": seg_count,
                     "lan_enabled": True,
-                    "protocol_mode": "ptReal" if is_h60a1 else "standard",
+                    "protocol_mode": "standard",
                     "power": True,
                     "brightness": 80,
                     "ring_brightness": 80,
@@ -216,15 +265,24 @@ class GoveeStudioCoordinator:
                 }
             )
             added += 1
-        if added:
+
+        if added or updated:
             await self.async_save()
             self._notify_listeners()
         return {
             "discovered": discovered,
             "added": added,
-            "udp_available": self.lan.available,
-            "last_error": self.lan.last_error,
+            "updated": updated,
+            "lan_status": self.lan.get_status(),
         }
+
+    async def async_test_device(self, device_id: str) -> dict[str, Any]:
+        """Send an immediate official LAN test packet sequence to confirm connectivity."""
+        dev = self.get_device(device_id)
+        if not dev:
+            raise KeyError("Device not found")
+        res = await self.lan.test_device(str(dev["ip"]), int(dev.get("port", COMMAND_PORT)))
+        return {**res, "lan_status": self.lan.get_status()}
 
     async def async_add_device(self, payload: dict[str, Any]) -> dict[str, Any]:
         ip = str(payload.get("ip", "")).strip()
@@ -235,15 +293,16 @@ class GoveeStudioCoordinator:
         main_color = str(payload.get("main_color", "#FFB86C"))
         dev = {
             "id": payload.get("id") or f"govee_{uuid.uuid4().hex[:6]}",
-            "name": str(payload.get("name") or "New Govee Light").strip(),
+            "name": str(payload.get("name") or f"Govee ({ip.split('.')[-1]})").strip(),
+            "mac": str(payload.get("mac") or ""),
             "sku": str(payload.get("sku") or ("H60A1" if layout == "ceiling_ring_main" else "H61A1")).upper(),
-            "room": str(payload.get("room") or "Unassigned").strip(),
+            "room": str(payload.get("room") or "").strip(),
             "ip": ip,
             "port": int(payload.get("port") or COMMAND_PORT),
             "layout_type": layout,
             "segment_count": seg_count,
-            "lan_enabled": bool(payload.get("lan_enabled", False)),
-            "protocol_mode": payload.get("protocol_mode") or ("standard" if layout == "bulb" else "ptReal"),
+            "lan_enabled": bool(payload.get("lan_enabled", True)),
+            "protocol_mode": payload.get("protocol_mode") or "standard",
             "power": True,
             "brightness": 80,
             "ring_brightness": 80,

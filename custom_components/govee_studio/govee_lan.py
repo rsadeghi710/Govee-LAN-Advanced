@@ -9,6 +9,7 @@ import json
 import logging
 import socket
 import struct
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .const import COMMAND_PORT, DISCOVERY_PORT, LISTEN_PORT, MULTICAST_ADDR
@@ -115,7 +116,7 @@ class _GoveeUdpProtocol(asyncio.DatagramProtocol):
 
 
 class GoveeLanClient:
-    """Manages local UDP discovery and command dispatch to Govee fixtures."""
+    """Manages local UDP discovery (4001/4002) and direct command dispatch (4003)."""
 
     def __init__(
         self,
@@ -124,10 +125,41 @@ class GoveeLanClient:
     ) -> None:
         self._loop = loop
         self._on_discovered_cb = on_discovered
-        self._transport: asyncio.DatagramTransport | None = None
+        self._listen_transport: asyncio.DatagramTransport | None = None
+        self._send_sock: socket.socket | None = None
         self._discovered: dict[str, dict[str, Any]] = {}
         self.available: bool = False
+        self.listen_bound: bool = False
         self.last_error: str | None = None
+        self.last_sent_to: str | None = None
+        self.last_sent_at: str | None = None
+        self.packets_sent: int = 0
+
+    def get_status(self) -> dict[str, Any]:
+        return {
+            "available": self.available,
+            "listen_bound": self.listen_bound,
+            "last_error": self.last_error,
+            "last_sent_to": self.last_sent_to,
+            "last_sent_at": self.last_sent_at,
+            "packets_sent": self.packets_sent,
+        }
+
+    def _ensure_sender(self) -> socket.socket | None:
+        """Create an independent unbound UDP sender socket so port 4002 conflicts never block control."""
+        if self._send_sock is not None:
+            return self._send_sock
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, struct.pack("b", 2))
+            self._send_sock = sock
+            self.available = True
+            return sock
+        except OSError as err:
+            self.last_error = f"Sender socket error: {err}"
+            self.available = False
+            return None
 
     def _handle_discovered(self, info: dict[str, Any]) -> None:
         self._discovered[info["ip"]] = info
@@ -135,16 +167,22 @@ class GoveeLanClient:
             self._on_discovered_cb(info)
 
     async def start(self) -> None:
-        """Bind UDP listener socket on port 4002 and join multicast group."""
-        if self._transport is not None:
+        """Initialize sender socket and bind listener port 4002 for discovery replies."""
+        self._ensure_sender()
+        if self._listen_transport is not None:
             return
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_REUSEPORT"):
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                except OSError:
+                    pass
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             sock.bind(("0.0.0.0", LISTEN_PORT))
             mreq = struct.pack(
-                "4sl", socket.inet_aton(MULTICAST_ADDR), socket.INADDR_ANY
+                "4s4s", socket.inet_aton(MULTICAST_ADDR), socket.inet_aton("0.0.0.0")
             )
             try:
                 sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
@@ -156,53 +194,90 @@ class GoveeLanClient:
                 lambda: _GoveeUdpProtocol(self._handle_discovered),
                 sock=sock,
             )
-            self._transport = transport  # type: ignore[assignment]
-            self.available = True
+            self._listen_transport = transport  # type: ignore[assignment]
+            self.listen_bound = True
             self.last_error = None
         except OSError as err:
-            self.available = False
-            self.last_error = str(err)
-            _LOGGER.warning("Govee Studio UDP listener could not bind port %s: %s", LISTEN_PORT, err)
+            self.listen_bound = False
+            self.last_error = (
+                f"UDP port {LISTEN_PORT} unavailable ({err}). "
+                "If another Govee LAN integration is running, pause it to scan or enter IPs manually — direct commands on port 4003 still work."
+            )
+            _LOGGER.warning("Govee Studio listener bind failed: %s", self.last_error)
 
     def stop(self) -> None:
-        """Close UDP socket cleanly."""
-        if self._transport is not None:
+        """Close UDP sockets cleanly."""
+        if self._listen_transport is not None:
             try:
-                self._transport.close()
+                self._listen_transport.close()
             except Exception:
                 pass
-            self._transport = None
+            self._listen_transport = None
+        if self._send_sock is not None:
+            try:
+                self._send_sock.close()
+            except Exception:
+                pass
+            self._send_sock = None
+        self.listen_bound = False
         self.available = False
 
     def _send_json(self, ip: str, port: int, payload: dict[str, Any]) -> bool:
-        if not self._transport or not is_valid_ipv4(ip):
+        sock = self._ensure_sender()
+        if not sock or not is_valid_ipv4(ip):
             return False
         target_port = int(port) if 1 <= int(port) <= 65535 else COMMAND_PORT
         try:
-            raw = json.dumps(payload).encode("utf-8")
-            self._transport.sendto(raw, (ip, target_port))
+            raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            sock.sendto(raw, (ip, target_port))
+            self.packets_sent += 1
+            if ip not in (MULTICAST_ADDR, "255.255.255.255"):
+                self.last_sent_to = f"{ip}:{target_port}"
+                self.last_sent_at = datetime.now(timezone.utc).isoformat()
             return True
         except OSError as err:
+            self.last_error = f"Send failed to {ip}:{target_port} ({err})"
             _LOGGER.debug("UDP send error to %s:%s -> %s", ip, target_port, err)
             return False
 
-    async def scan(self, timeout: float = 1.6) -> list[dict[str, Any]]:
-        """Send Govee multicast scan probe and collect responding devices."""
+    async def scan(self, timeout: float = 2.4) -> list[dict[str, Any]]:
+        """Send Govee multicast & broadcast scan probes twice and collect replies on 4002."""
         self._discovered.clear()
-        if not self._transport:
-            await self.start()
-        if not self._transport:
-            return []
+        await self.start()
         probe = {"msg": {"cmd": "scan", "data": {"account_topic": "reserve"}}}
-        self._send_json(MULTICAST_ADDR, DISCOVERY_PORT, probe)
-        await asyncio.sleep(timeout)
+
+        # Send twice across both multicast and subnet broadcast for maximum reliability
+        for _ in range(2):
+            self._send_json(MULTICAST_ADDR, DISCOVERY_PORT, probe)
+            self._send_json("255.255.255.255", DISCOVERY_PORT, probe)
+            await asyncio.sleep(timeout / 2)
+
         return list(self._discovered.values())
+
+    async def test_device(self, ip: str, port: int = COMMAND_PORT) -> dict[str, Any]:
+        """Send an unmistakable official LAN test sequence (on -> bright -> sky blue -> warm white)."""
+        if not is_valid_ipv4(ip):
+            return {"sent": False, "error": "Invalid IPv4 address."}
+        ok_turn = self._send_json(ip, port, {"msg": {"cmd": "turn", "data": {"value": 1}}})
+        await asyncio.sleep(0.08)
+        ok_bri = self._send_json(ip, port, {"msg": {"cmd": "brightness", "data": {"value": 85}}})
+        await asyncio.sleep(0.08)
+        ok_col = self._send_json(
+            ip,
+            port,
+            {"msg": {"cmd": "colorwc", "data": {"color": {"r": 3, "g": 169, "b": 244}, "colorTemInKelvin": 0}}},
+        )
+        return {
+            "sent": bool(ok_turn or ok_bri or ok_col),
+            "target": f"{ip}:{port}",
+            "error": None if (ok_turn or ok_bri or ok_col) else self.last_error,
+        }
 
     async def apply_device_state(self, device: dict[str, Any]) -> bool:
         """Dispatch power, brightness, and color/segment frame to one Govee device."""
         if not device.get("lan_enabled", False):
             return False
-        ip = str(device.get("ip", ""))
+        ip = str(device.get("ip", "")).strip()
         port = int(device.get("port", COMMAND_PORT))
         power = bool(device.get("power", True))
 
@@ -221,30 +296,31 @@ class GoveeLanClient:
             ),
         )
 
-        self._send_json(ip, port, {"msg": {"cmd": "turn", "data": {"value": 1}}})
-        self._send_json(ip, port, {"msg": {"cmd": "brightness", "data": {"value": effective_b}}})
+        ok_on = self._send_json(ip, port, {"msg": {"cmd": "turn", "data": {"value": 1}}})
+        ok_bri = self._send_json(ip, port, {"msg": {"cmd": "brightness", "data": {"value": effective_b}}})
 
-        protocol = device.get("protocol_mode", "ptReal")
+        protocol = device.get("protocol_mode", "standard")
         segments = list(device.get("segments") or ["#FFB86C"])
         main_color = str(device.get("main_color") or segments[0])
 
         if protocol == "standard" or layout == "bulb":
             r, g, b = hex_to_rgb(main_color if layout == "ceiling_ring_main" else segments[0])
-            return self._send_json(
+            ok_col = self._send_json(
                 ip,
                 port,
                 {"msg": {"cmd": "colorwc", "data": {"color": {"r": r, "g": g, "b": b}, "colorTemInKelvin": 0}}},
             )
+            return ok_on or ok_bri or ok_col
 
         if protocol == "razer":
             combined = segments + ([main_color] if layout == "ceiling_ring_main" else [])
             pt = encode_razer_packet(combined)
-            return self._send_json(ip, port, {"msg": {"cmd": "razer", "data": {"pt": pt}}})
+            return self._send_json(ip, port, {"msg": {"cmd": "razer", "data": {"pt": pt}}}) or ok_on
 
-        # Default: ptReal segment packet dispatch for H60A1 and multi-segment RGBIC devices
+        # ptReal segment packet dispatch
         packets = encode_pt_real_segments(segments, main_color, include_main=(layout == "ceiling_ring_main"))
         sent_any = False
         for pt in packets:
             if self._send_json(ip, port, {"msg": {"cmd": "ptReal", "data": {"command": [pt]}}}):
                 sent_any = True
-        return sent_any
+        return sent_any or ok_on

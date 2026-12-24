@@ -1,4 +1,4 @@
-/* Govee Studio — Native Home Assistant Custom Sidebar Panel (Zero-Build Web Component) */
+/* Govee Studio — Native Home Assistant Custom Sidebar Panel (v1.1.0) */
 
 const WARM_WHITES = [
   { k: '2.2k', name: 'Candlelight', hex: '#FF9338' },
@@ -71,7 +71,7 @@ class GoveeStudioPanel extends HTMLElement {
     this._presets = [];
     this._animations = [];
     this._playback = null;
-    this._lanStatus = { available: true, last_error: null };
+    this._lanStatus = {};
     this._activeId = '';
     this._syncBoth = false;
     this._selectedSegs = Array.from({ length: 13 }, (_, i) => i);
@@ -82,6 +82,8 @@ class GoveeStudioPanel extends HTMLElement {
     this._activeAnimId = '';
     this._activeKfIdx = 0;
     this._showAddDevice = false;
+    this._editingDevId = '';
+    this._scanning = false;
   }
 
   set hass(value) {
@@ -103,7 +105,7 @@ class GoveeStudioPanel extends HTMLElement {
     this._toastTimer = setTimeout(() => {
       this._toast = '';
       this._render();
-    }, 2800);
+    }, 3400);
   }
 
   async _bootstrap() {
@@ -116,6 +118,7 @@ class GoveeStudioPanel extends HTMLElement {
       this._lanStatus = res.lan_status || {};
       this._activeId = this._devices[0]?.id || '';
       this._activeAnimId = this._animations[0]?.id || '';
+      if (this._devices.length === 0) this._tab = 'devices';
       this._render();
     } catch (err) {
       this._notify(`Failed to load Govee Studio: ${err?.message || err}`);
@@ -144,11 +147,13 @@ class GoveeStudioPanel extends HTMLElement {
     this._saveTimer = setTimeout(async () => {
       for (const id of ids) {
         try {
-          await this._api('PUT', `devices/${id}`, patch);
+          const res = await this._api('PUT', `devices/${id}`, patch);
+          if (res?.lan_status) this._lanStatus = res.lan_status;
         } catch (err) {
           this._notify(`Update failed: ${err?.message || err}`);
         }
       }
+      this._render();
     }, 80);
   }
 
@@ -167,37 +172,53 @@ class GoveeStudioPanel extends HTMLElement {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 12px;
-        padding: 12px 20px;
+        gap: 10px;
+        padding: 10px 16px;
         background: var(--app-header-background-color, var(--card-background-color, #1c2331));
         border-bottom: 1px solid var(--divider-color, #2b3548);
         position: sticky; top: 0; z-index: 20;
       }
-      .title { font-size: 18px; font-weight: 600; display: flex; align-items: center; gap: 10px; }
-      .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+      .title { font-size: 16px; font-weight: 700; white-space: nowrap; flex-shrink: 0; }
+      .tabs {
+        display: flex; gap: 4px; overflow-x: auto; flex-wrap: nowrap;
+        -webkit-overflow-scrolling: touch; scrollbar-width: none;
+      }
+      .tabs::-webkit-scrollbar { display: none; }
       .tab {
         border: 1px solid transparent;
         background: transparent;
         color: var(--secondary-text-color, #94a3b8);
-        padding: 7px 14px;
+        padding: 6px 11px;
         border-radius: 8px;
         cursor: pointer;
         font-size: 13px;
         font-weight: 500;
+        white-space: nowrap;
+        flex-shrink: 0;
       }
       .tab.active {
         background: rgba(3, 169, 244, 0.16);
         color: #03a9f4;
         border-color: rgba(3, 169, 244, 0.35);
       }
-      .wrap { max-width: 1280px; margin: 0 auto; padding: 20px; }
-      .grid { display: grid; grid-template-columns: 1.3fr 1fr; gap: 20px; }
+      .wrap { max-width: 1280px; margin: 0 auto; padding: 16px; }
+      .grid { display: grid; grid-template-columns: 1.3fr 1fr; gap: 16px; }
       @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
       .card {
         background: var(--card-background-color, #1c2331);
         border: 1px solid var(--divider-color, #2b3548);
         border-radius: 12px;
-        padding: 18px;
+        padding: 16px;
+      }
+      .warn {
+        background: rgba(245, 158, 11, 0.12);
+        border: 1px solid rgba(245, 158, 11, 0.4);
+        color: #fbbf24;
+        border-radius: 10px;
+        padding: 12px 14px;
+        font-size: 12px;
+        line-height: 1.5;
+        margin-bottom: 14px;
       }
       .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
       .between { justify-content: space-between; }
@@ -210,15 +231,18 @@ class GoveeStudioPanel extends HTMLElement {
         font-size: 12px;
         font-weight: 600;
         cursor: pointer;
+        white-space: nowrap;
       }
       .btn.primary { background: #03a9f4; border-color: #03a9f4; color: #fff; }
       .btn.active { border-color: #03a9f4; background: rgba(3,169,244,0.16); color: #38bdf8; }
+      .btn.warnbtn { border-color: #f59e0b; background: rgba(245,158,11,0.16); color: #fbbf24; }
       .btn.danger { color: #f87171; }
+      .btn:disabled { opacity: 0.55; cursor: default; }
       .muted { color: var(--secondary-text-color, #94a3b8); font-size: 12px; }
       .mono { font-family: ui-monospace, SFMono-Regular, monospace; font-variant-numeric: tabular-nums; }
       .stage {
         display: flex; flex-direction: column; align-items: center; justify-content: center;
-        padding: 18px; margin: 14px 0; border-radius: 12px;
+        padding: 14px; margin: 14px 0; border-radius: 12px;
         background: rgba(15, 23, 42, 0.35);
       }
       .ww-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; margin-top: 8px; }
@@ -240,22 +264,43 @@ class GoveeStudioPanel extends HTMLElement {
         font-size: 12px;
       }
       .preset-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
-      .toast {
-        position: fixed; bottom: 18px; right: 18px; z-index: 50;
-        background: #0284c7; color: #fff; padding: 10px 14px; border-radius: 8px;
-        font-size: 12px; font-weight: 500; box-shadow: 0 8px 24px rgba(0,0,0,0.3);
+      .dev-list { display: flex; flex-direction: column; gap: 10px; }
+      .dev-row {
+        display: flex; flex-direction: column; gap: 10px;
+        padding: 14px; border-radius: 10px;
+        background: var(--card-background-color, #1c2331);
+        border: 1px solid var(--divider-color, #2b3548);
       }
-      table { width: 100%; border-collapse: collapse; font-size: 12px; }
-      th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--divider-color, #2b3548); }
+      .edit-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
+      .toast {
+        position: fixed; bottom: 18px; right: 18px; left: 18px; z-index: 50;
+        background: #0284c7; color: #fff; padding: 10px 14px; border-radius: 8px;
+        font-size: 12px; font-weight: 500; box-shadow: 0 8px 24px rgba(0,0,0,0.35);
+        max-width: 420px; margin-left: auto;
+      }
       .strip-segs { display: grid; grid-template-columns: repeat(auto-fit, minmax(26px, 1fr)); gap: 6px; width: 100%; }
       .strip-seg { height: 48px; border-radius: 6px; border: 2px solid transparent; cursor: pointer; }
       .strip-seg.sel { border-color: #03a9f4; }
     `;
   }
 
+  _renderEmptyState() {
+    return `
+      <div class="card" style="text-align:center;padding:34px 20px">
+        <div style="font-size:17px;font-weight:700;margin-bottom:8px">No Govee lights added yet</div>
+        <p class="muted" style="max-width:440px;margin:0 auto 18px;line-height:1.5">
+          Make sure <strong>LAN Control</strong> is switched ON inside the Govee Home app for each light, then scan your network or enter your light's IP address manually.
+        </p>
+        <div class="row" style="justify-content:center">
+          <button class="btn primary" id="empty-scan">${this._scanning ? 'Scanning...' : 'Scan Local LAN'}</button>
+          <button class="btn" id="empty-add">Add Device Manually</button>
+        </div>
+      </div>`;
+  }
+
   _renderStudio() {
     const dev = this._activeDevice();
-    if (!dev) return `<div class="card">No devices registered. Open Devices and click Scan LAN.</div>`;
+    if (!dev) return this._renderEmptyState();
     const isDual = dev.layout_type === 'ceiling_ring_main';
     const segs = dev.segments || [];
     const count = segs.length || 13;
@@ -271,7 +316,7 @@ class GoveeStudioPanel extends HTMLElement {
           stroke="${sel ? '#03A9F4' : 'rgba(15,23,42,0.5)'}" stroke-width="${sel ? 3 : 1}" style="cursor:pointer"/>`;
       }).join('');
       visualizer = `
-        <svg viewBox="0 0 320 320" width="300" height="300">
+        <svg viewBox="0 0 320 320" width="290" height="290" style="max-width:100%;height:auto">
           <circle cx="160" cy="160" r="142" fill="#0f172a" stroke="#334155" stroke-width="2"/>
           ${paths}
           <circle data-main="1" cx="160" cy="160" r="88"
@@ -288,12 +333,17 @@ class GoveeStudioPanel extends HTMLElement {
     }
 
     return `
-      <div class="row between" style="margin-bottom:14px">
+      ${!dev.lan_enabled ? `
+        <div class="warn row between">
+          <span><strong>LAN Control is switched OFF</strong> for ${esc(dev.name)} — changes won't be sent to ${esc(dev.ip)}.</span>
+          <button class="btn warnbtn" id="enable-lan-now">Turn LAN On</button>
+        </div>` : ''}
+      <div class="row between" style="margin-bottom:12px">
         <div class="row">
           ${this._devices.map((d) => `<button class="btn ${d.id === dev.id ? 'active' : ''}" data-pick-dev="${esc(d.id)}">${esc(d.name)} <span class="muted mono">${esc(d.sku)}</span></button>`).join('')}
         </div>
         <div class="row">
-          <button class="btn ${this._syncBoth ? 'active' : ''}" id="sync-both">Sync Both H60A1s</button>
+          ${this._devices.filter((d) => d.layout_type === 'ceiling_ring_main').length >= 2 ? `<button class="btn ${this._syncBoth ? 'active' : ''}" id="sync-both">Sync Both H60A1s</button>` : ''}
           <button class="btn primary" id="save-preset-btn">Save Preset</button>
         </div>
       </div>
@@ -305,7 +355,10 @@ class GoveeStudioPanel extends HTMLElement {
               <div style="font-size:16px;font-weight:600">${esc(dev.name)}</div>
               <div class="muted mono">${esc(dev.sku)} · ${esc(dev.ip)}:${dev.port} · ${esc(dev.protocol_mode)} · ${dev.lan_enabled ? 'LAN On' : 'LAN Off'}</div>
             </div>
-            <button class="btn ${dev.power ? 'active' : ''}" id="toggle-power">${dev.power ? 'On' : 'Off'}</button>
+            <div class="row">
+              <button class="btn" data-test-dev="${esc(dev.id)}">Test</button>
+              <button class="btn ${dev.power ? 'active' : ''}" id="toggle-power">${dev.power ? 'On' : 'Off'}</button>
+            </div>
           </div>
           <div class="stage">${visualizer}</div>
           <div class="row" style="margin-bottom:8px">
@@ -388,11 +441,11 @@ class GoveeStudioPanel extends HTMLElement {
         </div>
       </div>
       <div class="card">
-        <div class="row" style="gap:14px;margin-bottom:16px">
-          <label style="flex:2"><span class="muted">Name</span><input type="text" id="anim-name" value="${esc(anim.name)}"/></label>
-          <label style="flex:1"><span class="muted">Duration (sec)</span><input type="number" step="0.5" min="1" id="anim-dur" value="${(anim.duration_ms / 1000).toFixed(1)}"/></label>
-          <label style="flex:1"><span class="muted">FPS</span><input type="number" min="1" max="20" id="anim-fps" value="${anim.fps}"/></label>
-          <label style="flex:1"><span class="muted">Transition</span>
+        <div class="edit-grid" style="margin-bottom:14px">
+          <label><span class="muted">Name</span><input type="text" id="anim-name" value="${esc(anim.name)}"/></label>
+          <label><span class="muted">Duration (sec)</span><input type="number" step="0.5" min="1" id="anim-dur" value="${(anim.duration_ms / 1000).toFixed(1)}"/></label>
+          <label><span class="muted">FPS</span><input type="number" min="1" max="20" id="anim-fps" value="${anim.fps}"/></label>
+          <label><span class="muted">Transition</span>
             <select id="anim-interp">
               <option value="linear" ${anim.interpolation === 'linear' ? 'selected' : ''}>Linear Fade</option>
               <option value="ease" ${anim.interpolation === 'ease' ? 'selected' : ''}>Ease In-Out</option>
@@ -410,62 +463,101 @@ class GoveeStudioPanel extends HTMLElement {
           <button class="btn" id="add-kf">+ Add Keyframe</button>
         </div>
         ${kf ? `
-          <div class="row" style="gap:12px">
-            <label style="flex:1"><span class="muted">Ring Fill</span><input type="color" id="kf-ring-col" value="${esc(kf.ring_colors[0] || '#FFB86C')}" style="height:36px;width:100%"/></label>
-            <label style="flex:1"><span class="muted">Main Panel</span><input type="color" id="kf-main-col" value="${esc(kf.main_color || '#FFB86C')}" style="height:36px;width:100%"/></label>
-            <label style="flex:1"><span class="muted">Ring Bright (${kf.ring_brightness}%)</span><input type="range" id="kf-rb" min="0" max="100" value="${kf.ring_brightness}"/></label>
-            <label style="flex:1"><span class="muted">Main Bright (${kf.main_brightness}%)</span><input type="range" id="kf-mb" min="0" max="100" value="${kf.main_brightness}"/></label>
+          <div class="edit-grid">
+            <label><span class="muted">Ring Fill</span><input type="color" id="kf-ring-col" value="${esc(kf.ring_colors[0] || '#FFB86C')}" style="height:36px;width:100%"/></label>
+            <label><span class="muted">Main Panel</span><input type="color" id="kf-main-col" value="${esc(kf.main_color || '#FFB86C')}" style="height:36px;width:100%"/></label>
+            <label><span class="muted">Ring Bright (${kf.ring_brightness}%)</span><input type="range" id="kf-rb" min="0" max="100" value="${kf.ring_brightness}"/></label>
+            <label><span class="muted">Main Bright (${kf.main_brightness}%)</span><input type="range" id="kf-mb" min="0" max="100" value="${kf.main_brightness}"/></label>
           </div>` : ''}
       </div>`;
   }
 
   _renderDevices() {
+    const ls = this._lanStatus || {};
     return `
-      <div class="row between" style="margin-bottom:14px">
-        <div class="muted mono">UDP Multicast 239.255.255.250:4001 · Listen 4002 · Send 4003</div>
+      <div class="row between" style="margin-bottom:12px">
+        <div class="muted mono">
+          Port 4002: ${ls.listen_bound ? 'Listening' : 'Busy/Blocked'} · Sent: ${ls.packets_sent || 0}${ls.last_sent_to ? ` → ${esc(ls.last_sent_to)}` : ''}
+        </div>
         <div class="row">
-          <button class="btn" id="scan-lan">Scan LAN</button>
+          <button class="btn" id="scan-lan" ${this._scanning ? 'disabled' : ''}>${this._scanning ? 'Scanning...' : 'Scan LAN'}</button>
           <button class="btn primary" id="toggle-add-dev">Add Device</button>
         </div>
       </div>
+
+      ${ls.last_error ? `<div class="warn">${esc(ls.last_error)}</div>` : ''}
+
       ${this._showAddDevice ? `
         <div class="card" style="margin-bottom:14px">
-          <div class="row" style="gap:10px">
-            <label style="flex:1"><span class="muted">Name</span><input type="text" id="nd-name" placeholder="Living Room H60A1"/></label>
-            <label style="flex:1"><span class="muted">SKU</span><input type="text" id="nd-sku" value="H60A1"/></label>
-            <label style="flex:1"><span class="muted">IPv4</span><input type="text" id="nd-ip" placeholder="192.168.1.45"/></label>
-            <label style="flex:1"><span class="muted">Layout</span>
+          <div style="font-weight:600;font-size:13px;margin-bottom:10px">Add Govee Light Manually</div>
+          <div class="edit-grid">
+            <label><span class="muted">Name</span><input type="text" id="nd-name" placeholder="Kitchen Ceiling"/></label>
+            <label><span class="muted">SKU</span><input type="text" id="nd-sku" value="H60A1"/></label>
+            <label><span class="muted">IPv4 Address</span><input type="text" id="nd-ip" placeholder="192.168.1.50"/></label>
+            <label><span class="muted">Layout</span>
               <select id="nd-layout">
-                <option value="ceiling_ring_main">H60A1 Ring+Main</option>
+                <option value="ceiling_ring_main">H60A1 Ring + Main</option>
                 <option value="strip">RGBIC Strip</option>
                 <option value="bar">Light Bar</option>
                 <option value="bulb">Bulb</option>
               </select>
             </label>
-            <button class="btn primary" id="save-new-dev" style="margin-top:16px">Save</button>
+            <label><span class="muted">Protocol</span>
+              <select id="nd-proto">
+                <option value="standard">Standard JSON (Reliable)</option>
+                <option value="ptReal">ptReal (Segments)</option>
+                <option value="razer">Razer Stream</option>
+              </select>
+            </label>
+          </div>
+          <div class="row" style="margin-top:12px">
+            <button class="btn primary" id="save-new-dev">Save Device</button>
+            <button class="btn" id="cancel-new-dev">Cancel</button>
           </div>
         </div>` : ''}
-      <div class="card" style="overflow-x:auto">
-        <table>
-          <thead><tr><th>Fixture</th><th>IP Address</th><th>Protocol</th><th>LAN Switch</th><th>Actions</th></tr></thead>
-          <tbody>
-            ${this._devices.map((d) => `
-              <tr>
-                <td><div class="row">${thumbSvg(d.segments, d.main_color, 30)}<div><div style="font-weight:600">${esc(d.name)}</div><div class="muted mono">${esc(d.sku)} · ${d.segment_count} segs</div></div></div></td>
-                <td class="mono">${esc(d.ip)}:${d.port}</td>
-                <td>
+
+      ${this._devices.length === 0 ? this._renderEmptyState() : `
+        <div class="dev-list">
+          ${this._devices.map((d) => {
+            const editing = this._editingDevId === d.id;
+            return `
+              <div class="dev-row">
+                <div class="row between">
+                  <div class="row">
+                    ${thumbSvg(d.segments, d.main_color, 36)}
+                    <div>
+                      <div style="font-weight:600;font-size:14px">${esc(d.name)}</div>
+                      <div class="muted mono">${esc(d.sku)} · ${esc(d.ip)}:${d.port} · ${d.segment_count} segs</div>
+                    </div>
+                  </div>
+                  <div class="row">
+                    <button class="btn" data-test-dev="${esc(d.id)}">Test</button>
+                    <button class="btn ${d.lan_enabled ? 'active' : 'warnbtn'}" data-lan="${esc(d.id)}">${d.lan_enabled ? 'LAN On' : 'LAN Off'}</button>
+                    <button class="btn" data-edit-dev="${esc(d.id)}">${editing ? 'Close' : 'Edit'}</button>
+                  </div>
+                </div>
+                <div class="row between">
                   <select data-proto="${esc(d.id)}" style="width:auto">
-                    <option value="ptReal" ${d.protocol_mode === 'ptReal' ? 'selected' : ''}>ptReal (Segments)</option>
-                    <option value="razer" ${d.protocol_mode === 'razer' ? 'selected' : ''}>Razer Stream</option>
-                    <option value="standard" ${d.protocol_mode === 'standard' ? 'selected' : ''}>Standard JSON</option>
+                    <option value="standard" ${d.protocol_mode === 'standard' ? 'selected' : ''}>Standard JSON (Power/Bright/Color)</option>
+                    <option value="ptReal" ${d.protocol_mode === 'ptReal' ? 'selected' : ''}>ptReal (Experimental Segments)</option>
+                    <option value="razer" ${d.protocol_mode === 'razer' ? 'selected' : ''}>Razer Stream (UDP)</option>
                   </select>
-                </td>
-                <td><button class="btn ${d.lan_enabled ? 'active' : ''}" data-lan="${esc(d.id)}">${d.lan_enabled ? 'LAN On' : 'LAN Off'}</button></td>
-                <td><button class="btn danger" data-del-dev="${esc(d.id)}">Remove</button></td>
-              </tr>`).join('')}
-          </tbody>
-        </table>
-      </div>`;
+                  <button class="btn danger" data-del-dev="${esc(d.id)}">Remove</button>
+                </div>
+                ${editing ? `
+                  <div class="edit-grid" style="padding-top:10px;border-top:1px solid var(--divider-color,#2b3548)">
+                    <label><span class="muted">Name</span><input type="text" data-ed-name="${esc(d.id)}" value="${esc(d.name)}"/></label>
+                    <label><span class="muted">IP Address</span><input type="text" data-ed-ip="${esc(d.id)}" value="${esc(d.ip)}"/></label>
+                    <label><span class="muted">SKU</span><input type="text" data-ed-sku="${esc(d.id)}" value="${esc(d.sku)}"/></label>
+                    <label><span class="muted">Segments</span><input type="number" min="1" max="40" data-ed-segs="${esc(d.id)}" value="${d.segment_count}"/></label>
+                    <div style="display:flex;align-items:flex-end">
+                      <button class="btn primary" data-save-edit="${esc(d.id)}">Save Changes</button>
+                    </div>
+                  </div>` : ''}
+              </div>`;
+          }).join('')}
+        </div>`}
+    `;
   }
 
   _render() {
@@ -503,6 +595,42 @@ class GoveeStudioPanel extends HTMLElement {
         this._render();
       })
     );
+    const runScan = async () => {
+      this._scanning = true;
+      this._render();
+      try {
+        const res = await this._api('POST', 'scan', {});
+        this._devices = res.devices || this._devices;
+        this._lanStatus = res.lan_status || this._lanStatus;
+        if (!this._activeId && this._devices[0]) this._activeId = this._devices[0].id;
+        const found = (res.discovered || []).length;
+        this._notify(
+          found > 0
+            ? `Found ${found} light(s) (${res.added || 0} new, ${res.updated || 0} updated).`
+            : res.lan_status?.last_error
+            ? res.lan_status.last_error
+            : 'No scan replies on port 4002. Check LAN Control in the Govee app or add your IPs manually.'
+        );
+      } catch (err) {
+        this._notify(`Scan failed: ${err?.message || err}`);
+      } finally {
+        this._scanning = false;
+        this._render();
+      }
+    };
+    sr.querySelector('#scan-lan')?.addEventListener('click', runScan);
+    sr.querySelector('#empty-scan')?.addEventListener('click', runScan);
+    sr.querySelector('#empty-add')?.addEventListener('click', () => {
+      this._tab = 'devices';
+      this._showAddDevice = true;
+      this._render();
+    });
+
+    sr.querySelector('#enable-lan-now')?.addEventListener('click', () => {
+      const d = this._activeDevice();
+      if (d) this._pushState([d.id], { lan_enabled: true });
+    });
+
     sr.querySelectorAll('[data-pick-dev]').forEach((el) =>
       el.addEventListener('click', () => {
         this._activeId = el.dataset.pickDev;
@@ -520,6 +648,22 @@ class GoveeStudioPanel extends HTMLElement {
       const d = this._activeDevice();
       if (d) this._pushState(this._targetIds(), { power: !d.power });
     });
+    sr.querySelectorAll('[data-test-dev]').forEach((el) =>
+      el.addEventListener('click', async () => {
+        try {
+          const res = await this._api('POST', `devices/${el.dataset.testDev}/test`, {});
+          if (res?.lan_status) this._lanStatus = res.lan_status;
+          this._notify(
+            res.sent
+              ? `Sent test UDP command to ${res.target} — light should flash sky blue.`
+              : `Test failed: ${res.error || 'socket unavailable'}`
+          );
+        } catch (err) {
+          this._notify(`Test failed: ${err?.message || err}`);
+        }
+      })
+    );
+
     sr.querySelectorAll('[data-seg]').forEach((el) =>
       el.addEventListener('click', (e) => {
         const i = Number(el.dataset.seg);
@@ -718,14 +862,12 @@ class GoveeStudioPanel extends HTMLElement {
     });
 
     // Devices events
-    sr.querySelector('#scan-lan')?.addEventListener('click', async () => {
-      this._notify('Scanning local LAN...');
-      const res = await this._api('POST', 'scan', {});
-      this._devices = res.devices || this._devices;
-      this._notify(`Found ${(res.discovered || []).length} device(s), added ${res.added || 0}`);
-    });
     sr.querySelector('#toggle-add-dev')?.addEventListener('click', () => {
       this._showAddDevice = !this._showAddDevice;
+      this._render();
+    });
+    sr.querySelector('#cancel-new-dev')?.addEventListener('click', () => {
+      this._showAddDevice = false;
       this._render();
     });
     sr.querySelector('#save-new-dev')?.addEventListener('click', async () => {
@@ -734,24 +876,51 @@ class GoveeStudioPanel extends HTMLElement {
         sku: sr.querySelector('#nd-sku')?.value || 'H60A1',
         ip: sr.querySelector('#nd-ip')?.value || '',
         layout_type: sr.querySelector('#nd-layout')?.value || 'ceiling_ring_main',
+        protocol_mode: sr.querySelector('#nd-proto')?.value || 'standard',
         lan_enabled: true,
       };
       try {
         const dev = await this._api('POST', 'devices', payload);
         this._devices.push(dev);
+        if (!this._activeId) this._activeId = dev.id;
         this._showAddDevice = false;
-        this._notify(`Added ${dev.name}`);
+        this._notify(`Added ${dev.name} (${dev.ip})`);
       } catch (err) {
         this._notify(`Error: ${err?.message || err}`);
       }
     });
+    sr.querySelectorAll('[data-edit-dev]').forEach((el) =>
+      el.addEventListener('click', () => {
+        const id = el.dataset.editDev;
+        this._editingDevId = this._editingDevId === id ? '' : id;
+        this._render();
+      })
+    );
+    sr.querySelectorAll('[data-save-edit]').forEach((el) =>
+      el.addEventListener('click', async () => {
+        const id = el.dataset.saveEdit;
+        const name = sr.querySelector(`[data-ed-name="${id}"]`)?.value;
+        const ip = sr.querySelector(`[data-ed-ip="${id}"]`)?.value;
+        const sku = sr.querySelector(`[data-ed-sku="${id}"]`)?.value;
+        const segment_count = Number(sr.querySelector(`[data-ed-segs="${id}"]`)?.value || 13);
+        try {
+          const res = await this._api('PUT', `devices/${id}`, { name, ip, sku, segment_count });
+          const dev = this._devices.find((d) => d.id === id);
+          if (dev) Object.assign(dev, res.device || res);
+          this._editingDevId = '';
+          this._notify(`Updated ${name}`);
+        } catch (err) {
+          this._notify(`Save failed: ${err?.message || err}`);
+        }
+      })
+    );
     sr.querySelectorAll('[data-lan]').forEach((el) =>
       el.addEventListener('click', async () => {
         const d = this._devices.find((x) => x.id === el.dataset.lan);
         if (!d) return;
         d.lan_enabled = !d.lan_enabled;
         await this._api('PUT', `devices/${d.id}`, { lan_enabled: d.lan_enabled });
-        this._render();
+        this._notify(`${d.name} LAN ${d.lan_enabled ? 'On' : 'Off'}`);
       })
     );
     sr.querySelectorAll('[data-proto]').forEach((el) =>
@@ -760,13 +929,14 @@ class GoveeStudioPanel extends HTMLElement {
         if (!d) return;
         d.protocol_mode = el.value;
         await this._api('PUT', `devices/${d.id}`, { protocol_mode: el.value });
-        this._notify(`Protocol updated to ${el.value}`);
+        this._notify(`Protocol set to ${el.value}`);
       })
     );
     sr.querySelectorAll('[data-del-dev]').forEach((el) =>
       el.addEventListener('click', async () => {
         await this._api('DELETE', `devices/${el.dataset.delDev}`);
         this._devices = this._devices.filter((d) => d.id !== el.dataset.delDev);
+        if (this._activeId === el.dataset.delDev) this._activeId = this._devices[0]?.id || '';
         this._render();
       })
     );

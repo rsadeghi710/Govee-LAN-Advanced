@@ -16,61 +16,21 @@ from .const import (
     STORAGE_VERSION,
 )
 
+FAKE_SEED_DEVICES = {
+    ("h60a1_living", "192.168.1.41"),
+    ("h60a1_bedroom", "192.168.1.42"),
+}
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
 def default_store_data() -> dict[str, Any]:
-    """Return initial seeded presets and animations (devices populate via Scan LAN or manual add)."""
+    """Return initial presets and animations with NO fake placeholder devices."""
     warm_ring = ["#FFB86C"] * 13
     return {
-        "devices": [
-            {
-                "id": "h60a1_living",
-                "name": "Living Room H60A1",
-                "sku": "H60A1",
-                "room": "Living Room",
-                "ip": "192.168.1.41",
-                "port": 4003,
-                "layout_type": "ceiling_ring_main",
-                "segment_count": 13,
-                "lan_enabled": False,
-                "protocol_mode": "ptReal",
-                "power": True,
-                "brightness": 85,
-                "ring_brightness": 85,
-                "main_brightness": 90,
-                "segments": list(DEFAULT_SUNSET_RING),
-                "main_color": "#FFB86C",
-                "active_preset_id": "preset_cozy_sunset",
-                "active_animation_id": None,
-                "online": True,
-                "last_seen": _now_iso(),
-            },
-            {
-                "id": "h60a1_bedroom",
-                "name": "Bedroom H60A1",
-                "sku": "H60A1",
-                "room": "Bedroom",
-                "ip": "192.168.1.42",
-                "port": 4003,
-                "layout_type": "ceiling_ring_main",
-                "segment_count": 13,
-                "lan_enabled": False,
-                "protocol_mode": "ptReal",
-                "power": True,
-                "brightness": 70,
-                "ring_brightness": 65,
-                "main_brightness": 75,
-                "segments": list(warm_ring),
-                "main_color": "#FFA64D",
-                "active_preset_id": "preset_warm_2700",
-                "active_animation_id": None,
-                "online": True,
-                "last_seen": _now_iso(),
-            },
-        ],
+        "devices": [],
         "presets": [
             {
                 "id": "preset_warm_2700",
@@ -237,10 +197,24 @@ class GoveeStudioStore:
         self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, STORAGE_KEY)
 
     async def async_load(self) -> dict[str, Any]:
-        """Load existing store data or initialize defaults."""
+        """Load existing store data and automatically prune v1.0.0 placeholder devices."""
         data = await self._store.async_load()
         if not isinstance(data, dict) or "devices" not in data:
             data = default_store_data()
+            await self._store.async_save(data)
+            return data
+
+        original_devices = list(data.get("devices") or [])
+        cleaned = [
+            d
+            for d in original_devices
+            if not (
+                (d.get("id"), d.get("ip")) in FAKE_SEED_DEVICES
+                and not d.get("lan_enabled", False)
+            )
+        ]
+        if len(cleaned) != len(original_devices):
+            data["devices"] = cleaned
             await self._store.async_save(data)
         return data
 
