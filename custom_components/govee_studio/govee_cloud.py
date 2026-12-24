@@ -176,7 +176,7 @@ class GoveeCloudClient:
                     self.last_error = msg
                     raise GoveeCloudError(msg)
                 if resp.status == 429:
-                    msg = "Govee API rate limit reached (HTTP 429). Wait a few seconds and try again."
+                    msg = "Govee's Cloud API limits each light to ~10 commands/minute (HTTP 429). Wait ~15 seconds and try again."
                     self.last_error = msg
                     raise GoveeCloudError(msg)
                 if resp.status >= 400:

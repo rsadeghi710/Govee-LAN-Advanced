@@ -71,7 +71,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             frontend_url_path=PANEL_URL_PATH,
             sidebar_title=PANEL_TITLE,
             sidebar_icon=PANEL_ICON,
-            module_url=f"{PANEL_STATIC_URL}/govee-studio-panel.js?v=2.0.4",
+            module_url=f"{PANEL_STATIC_URL}/govee-studio-panel.js?v=2.0.5",
             require_admin=False,
         )
     except Exception as err:

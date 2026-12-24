@@ -1,4 +1,4 @@
-/* Govee Studio — Native Home Assistant Custom Sidebar Panel (v2.0.4) */
+/* Govee Studio — Native Home Assistant Custom Sidebar Panel (v2.0.5) */
 
 const WARM_WHITES = [
   { k: '2.2k', kelvin: 2200, name: 'Candlelight', hex: '#FF9338' },
@@ -29,14 +29,13 @@ const ILLUMINATE_WHITES = [
   { label: '6500K', kelvin: 6500 },
 ];
 
-// 6-band rainbow stays well under Govee Cloud OpenAPI rate limits (6 calls max)
+// 5-band rainbow stays well under Govee's ~10 req/min Cloud OpenAPI limit (5 calls)
 const RAINBOW_RING = [
-  '#FF0040', '#FF0040',
-  '#FF8800', '#FF8800',
-  '#FFE600', '#FFE600',
-  '#00E676', '#00E676',
-  '#00B8FF', '#00B8FF',
-  '#9D00FF', '#9D00FF', '#FF0040',
+  '#FF0040', '#FF0040', '#FF0040',
+  '#FFD400', '#FFD400',
+  '#00E676', '#00E676', '#00E676',
+  '#00B8FF', '#00B8FF', '#00B8FF',
+  '#9D00FF', '#9D00FF',
 ];
 
 function esc(value) {
@@ -586,9 +585,12 @@ class GoveeStudioPanel extends HTMLElement {
   _renderTimeline() {
     const anim = this._animations.find((a) => a.id === this._activeAnimId) || this._animations[0];
     if (!anim) return `<div class="card">No animations yet.</div>`;
+    const dev = this._activeDevice();
+    const isCloud = dev && (dev.protocol_mode === 'cloud' || dev.protocol_mode === 'hybrid');
     const isPlaying = this._playback && this._playback.animation_id === anim.id;
     const kf = anim.keyframes[this._activeKfIdx] || anim.keyframes[0];
     return `
+      ${isCloud ? `<div class="warn"><strong>Govee Cloud API Rate Limit (~10 commands/min per light):</strong> Rainbow Ring Spin automatically triggers Govee's smooth hardware <strong>Rainbow</strong> scene (1 API call total). Custom timeline fades update every 8 seconds to stay within Govee's limit.</div>` : ''}
       <div class="row between" style="margin-bottom:14px">
         <div class="row">
           ${this._animations.map((a) => `<button class="btn ${a.id === anim.id ? 'active' : ''}" data-pick-anim="${esc(a.id)}">${esc(a.name)}</button>`).join('')}
@@ -1194,8 +1196,13 @@ class GoveeStudioPanel extends HTMLElement {
       if (!a) return;
       try {
         const res = await this._api('POST', `animations/${a.id}/play`, { device_ids: this._targetIds() });
-        this._playback = res.playback;
-        this._notify(`Playing "${a.name}"`);
+        if (res?.playback?.mode === 'cloud_scene') {
+          this._playback = null;
+          this._notify('Started native Govee Rainbow scene (1 API call — zero rate-limit loop).');
+        } else {
+          this._playback = res.playback;
+          this._notify(`Playing "${a.name}"`);
+        }
       } catch (err) {
         this._notify(`Play failed: ${err?.message || err}`);
       }

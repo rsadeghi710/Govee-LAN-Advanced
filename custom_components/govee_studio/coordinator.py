@@ -1038,10 +1038,32 @@ class GoveeStudioCoordinator:
                 d["id"] for d in self.data["devices"][:1]
             ]
 
-        # Official Cloud API is rate-limited, so cap cloud-backed animations gently
-        raw_fps = max(1, min(20, int(anim.get("fps") or self.default_fps)))
         uses_cloud = any(self._should_use_cloud(self.get_device(d_id) or {}) for d_id in valid)
-        fps = min(raw_fps, 1) if uses_cloud else raw_fps
+        # On Cloud devices, use Govee's native 1-call hardware scene for Rainbow Spin so it never hits 429
+        if uses_cloud and (anim["id"] == "anim_rainbow_spin" or "rainbow" in str(anim.get("name", "")).lower()):
+            scene_activated = False
+            for d_id in valid:
+                dev = self.get_device(d_id)
+                if dev and self._should_use_cloud(dev):
+                    has_rainbow = any(
+                        str(s.get("name") or "").strip().lower() == "rainbow"
+                        for s in (dev.get("cloud_scenes") or [])
+                    )
+                    if has_rainbow:
+                        await self.async_apply_cloud_scene(d_id, "Rainbow")
+                        scene_activated = True
+            if scene_activated:
+                return {
+                    "animation_id": anim["id"],
+                    "animation_name": "Rainbow (Hardware Scene)",
+                    "target_device_ids": valid,
+                    "mode": "cloud_scene",
+                }
+
+        # Govee OpenAPI limits ~10 req/min per device — pace cloud timeline frames safely (~8s, 1-2 calls/frame)
+        raw_fps = max(1, min(20, int(anim.get("fps") or self.default_fps)))
+        interval = 8.0 if uses_cloud else (1.0 / raw_fps)
+        fps = 1 if uses_cloud else raw_fps
         duration_ms = max(500, int(anim.get("duration_ms", 6000)))
         loop = bool(anim.get("loop", True))
         ring_only = bool(anim.get("ring_only", False))
@@ -1065,7 +1087,6 @@ class GoveeStudioCoordinator:
 
         async def _runner() -> None:
             start = time.monotonic()
-            interval = 1.0 / fps
             try:
                 while self.playback:
                     elapsed_ms = (time.monotonic() - start) * 1000.0
@@ -1089,13 +1110,21 @@ class GoveeStudioCoordinator:
                             changed |= {"main_color", "ring_brightness", "main_brightness", "brightness"}
                         if self._should_use_cloud(dev):
                             try:
-                                await self._apply_cloud_state(
-                                    dev,
-                                    changed,
-                                    is_hybrid=dev.get("protocol_mode") == "hybrid",
+                                # Keep cloud timeline frames to 1 single segment call per tick
+                                sku = str(dev["sku"])
+                                cid = str(dev["cloud_device_id"])
+                                seg_min = int(dev.get("segment_min", 0))
+                                seg_max = int(dev.get("segment_max", seg_min + int(dev.get("segment_count", 13)) - 1))
+                                await self.cloud.async_set_segment_colors(
+                                    sku,
+                                    cid,
+                                    list(dev.get("segments") or []),
+                                    seg_min,
+                                    seg_max,
+                                    max_groups=1,
                                 )
                             except GoveeCloudError:
-                                break
+                                return
                         else:
                             await self.lan.apply_device_state(
                                 dev,
