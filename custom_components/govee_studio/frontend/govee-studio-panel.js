@@ -1,4 +1,4 @@
-/* Govee Studio — Native Home Assistant Custom Sidebar Panel (v2.0.0) */
+/* Govee Studio — Native Home Assistant Custom Sidebar Panel (v2.0.1) */
 
 const WARM_WHITES = [
   { k: '2.2k', name: 'Candlelight', hex: '#FF9338' },
@@ -496,7 +496,7 @@ class GoveeStudioPanel extends HTMLElement {
         <div class="row between">
           <div>
             <div style="font-size:15px;font-weight:600">Govee App Scenes, DIY & Snapshots</div>
-            <div class="muted">${scenes.length ? `${scenes.length} official effect(s) synced for ${esc(dev.name)}` : 'Connect your Govee Platform API key in Devices to load your exact Govee Home app dynamic scenes & DIY animations.'}</div>
+            <div class="muted">${scenes.length ? `${scenes.length} official effect(s) synced for ${esc(dev.name)} · Tip: save any custom Ring + Main look as a Snapshot or DIY in the Govee Home app, then click Sync Scenes Now.` : 'Connect your Govee Platform API key in Devices to load your exact Govee Home app dynamic scenes, DIYs & Snapshots.'}</div>
           </div>
           ${scenes.length ? `
           <div class="row">

@@ -83,19 +83,27 @@ def parse_capabilities(capabilities: list[dict[str, Any]]) -> dict[str, Any]:
             "segmentedColorRgb",
             "segmentedBrightness",
         ):
-            if instance == "segmentedColorRgb":
+            is_rgb = instance == "segmentedColorRgb"
+            if is_rgb:
                 parsed["has_segmented_rgb"] = True
             else:
                 parsed["has_segmented_brightness"] = True
             for field in params.get("fields") or []:
                 if isinstance(field, dict) and field.get("fieldName") == "segment":
                     er = field.get("elementRange") or {}
+                    sz = field.get("size") or {}
                     mn = int(er.get("min", 0))
                     mx = int(er.get("max", 0))
+                    sz_max = int(sz.get("max", 0)) if isinstance(sz.get("max"), int) else 0
                     if mx >= mn:
-                        parsed["segment_min"] = mn
-                        parsed["segment_max"] = mx
-                        parsed["segment_count"] = max(parsed["segment_count"], mx - mn + 1)
+                        # Prefer segmentedColorRgb range (H60A1 exposes 0..12 for color, 0..14 for brightness)
+                        if is_rgb or not parsed["has_segmented_rgb"]:
+                            eff_count = mx - mn + 1
+                            if sz_max > 0:
+                                eff_count = min(eff_count, sz_max)
+                            parsed["segment_min"] = mn
+                            parsed["segment_max"] = mn + eff_count - 1
+                            parsed["segment_count"] = eff_count
         elif cap_type == "devices.capabilities.dynamic_scene" and instance == "snapshot":
             for opt in params.get("options") or []:
                 if isinstance(opt, dict) and opt.get("name") and opt.get("value") is not None:
@@ -361,8 +369,8 @@ class GoveeCloudClient:
             rgb_int = hex_to_rgb_int(hex_color)
             grouped.setdefault(rgb_int, []).append(seg_idx)
 
-        calls = 0
-        for rgb_int, segs in grouped.items():
+        items = list(grouped.items())
+        for idx, (rgb_int, segs) in enumerate(items):
             await self.async_send_capability(
                 sku,
                 device_id,
@@ -370,10 +378,9 @@ class GoveeCloudClient:
                 "segmentedColorRgb",
                 {"segment": segs, "rgb": rgb_int},
             )
-            calls += 1
-            if len(grouped) > 1:
+            if idx + 1 < len(items):
                 await asyncio.sleep(0.08)
-        return calls
+        return len(items)
 
     async def async_apply_scene(
         self, sku: str, device_id: str, scene: dict[str, Any]

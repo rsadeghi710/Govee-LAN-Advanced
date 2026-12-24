@@ -384,9 +384,8 @@ class GoveeStudioCoordinator:
                 existing["cloud_scenes"] = deduped
                 if existing.get("layout_type") != "ceiling_ring_main" and is_h60a1:
                     existing["layout_type"] = "ceiling_ring_main"
-                has_lan_ip = existing.get("lan_enabled") and is_valid_ipv4(str(existing.get("ip") or ""))
-                if was_unlinked or existing.get("protocol_mode") in ("standard", "ptReal", "razer", None):
-                    existing["protocol_mode"] = "hybrid" if has_lan_ip else "cloud"
+                if was_unlinked or existing.get("protocol_mode") in ("standard", "ptReal", "razer", "hybrid", None):
+                    existing["protocol_mode"] = "cloud"
                 existing["online"] = True
                 existing["last_seen"] = _now_iso()
                 updated += 1
@@ -455,7 +454,16 @@ class GoveeStudioCoordinator:
         is_hybrid: bool,
         force_all: bool = False,
     ) -> bool:
-        """Send validated official API commands. Returns True if whole-light LAN should be skipped."""
+        """Send hardware-verified official API commands for H60A1 and other Govee fixtures.
+
+        Hardware-verified H60A1 behavior:
+          - Segments 0..12 are the 13 outer ring segments (`segmentedColorRgb` / `segmentedBrightness`).
+          - Setting `segmentedColorRgb` / `segmentedBrightness` ONLY affects the outer ring and leaves
+            the main panel untouched.
+          - Setting `colorRgb` sets the main panel (`0x000000` turns main OFF while ring stays lit);
+            re-applying `segmentedColorRgb` + `segmentedBrightness` right after keeps the ring intact.
+          - Setting `colorTemperatureK` enters Illuminate white mode for the fixture.
+        """
         sku = str(dev["sku"])
         cid = str(dev["cloud_device_id"])
         caps = dev.get("capabilities") or {}
@@ -465,10 +473,23 @@ class GoveeStudioCoordinator:
         all_segs = list(range(seg_min, seg_max + 1))
         has_seg_rgb = bool(caps.get("has_segmented_rgb", dev.get("layout_type") == "ceiling_ring_main"))
         has_seg_bri = bool(caps.get("has_segmented_brightness", dev.get("layout_type") == "ceiling_ring_main"))
+        is_dual = dev.get("layout_type") == "ceiling_ring_main" and (has_seg_rgb or has_seg_bri)
 
-        whole_keys = {"power", "brightness", "color_temp_kelvin", "main_color", "main_power", "main_brightness"}
+        def _effective_main_hex() -> str:
+            if not dev.get("main_power", True):
+                return "#000000"
+            mb = max(0, min(100, int(dev.get("main_brightness", 80))))
+            if mb == 0:
+                return "#000000"
+            r, g, b = hex_to_rgb(str(dev.get("main_color", "#FFB86C")))
+            scale = mb / 100.0
+            return _rgb_to_hex(r * scale, g * scale, b * scale)
+
+        whole_keys = {"power", "brightness", "color_temp_kelvin"}
+        main_keys = {"main_color", "main_power", "main_brightness"}
         ring_keys = {"segments", "ring_power", "ring_brightness"}
         has_whole_change = force_all or bool(changed_keys & whole_keys)
+        has_main_change = force_all or bool(changed_keys & main_keys)
         has_ring_change = force_all or bool(changed_keys & ring_keys)
 
         # Turning fixture completely off
@@ -478,54 +499,64 @@ class GoveeStudioCoordinator:
                 return True
             return False
 
-        # Turning fixture on (only via Cloud if not hybrid LAN)
-        if ("power" in changed_keys and dev.get("power")) and not is_hybrid:
-            await self.cloud.async_set_power(sku, cid, True)
+        # Turning fixture on
+        if ("power" in changed_keys and dev.get("power")) or force_all:
+            if not is_hybrid:
+                await self.cloud.async_set_power(sku, cid, True)
 
-        # Ring segment controls (official segmentedColorRgb / segmentedBrightness)
-        if has_ring_change and (has_seg_rgb or has_seg_bri):
-            # Avoid redundant segmentedColorRgb when whole-light color picker changed both main & uniform segments
-            uniform_whole_color = (
-                not force_all
-                and "main_color" in changed_keys
-                and "segments" in changed_keys
-                and len(set(dev.get("segments") or [])) == 1
-                and (dev.get("segments") or [None])[0] == dev.get("main_color")
-                and "ring_power" not in changed_keys
-                and "ring_brightness" not in changed_keys
-            )
-            if "ring_power" in changed_keys and not dev.get("ring_power", True):
+        # Master brightness
+        if ("brightness" in changed_keys or force_all) and dev.get("power", True):
+            if not is_hybrid:
+                val = int(dev.get("brightness", 100))
+                if val > 0:
+                    await self.cloud.async_set_brightness(sku, cid, max(1, min(100, val)))
+
+        # Color temperature (Illuminate mode)
+        if "color_temp_kelvin" in changed_keys and dev.get("color_temp_kelvin"):
+            if not is_hybrid:
+                await self.cloud.async_set_color_temp(sku, cid, int(dev["color_temp_kelvin"]))
+                return True
+            return False
+
+        # Main Panel change MUST go BEFORE outer ring segments so the ring stays independent!
+        sent_main_rgb = False
+        if has_main_change:
+            main_hex = _effective_main_hex() if is_dual else str(dev.get("main_color", "#FFB86C"))
+            await self.cloud.async_set_color_rgb(sku, cid, main_hex)
+            sent_main_rgb = True
+
+        # Outer Ring controls (`0..12`): run when ring changed OR right after main_color changed on H60A1
+        need_ring_apply = has_ring_change or (is_dual and sent_main_rgb)
+        if need_ring_apply and (has_seg_rgb or has_seg_bri):
+            ring_on = bool(dev.get("ring_power", True))
+            rb = int(dev.get("ring_brightness", 100)) if ring_on else 0
+            if not ring_on or rb <= 0:
                 if has_seg_bri:
                     await self.cloud.async_set_segment_brightness(sku, cid, all_segs, 0)
                 elif has_seg_rgb:
-                    await self.cloud.async_set_segment_colors(sku, cid, ["#000000"] * len(all_segs), seg_min, seg_max)
-            elif not uniform_whole_color:
-                if ("ring_power" in changed_keys or "ring_brightness" in changed_keys or force_all) and has_seg_bri:
-                    rb = int(dev.get("ring_brightness", 100)) if dev.get("ring_power", True) else 0
-                    await self.cloud.async_set_segment_brightness(sku, cid, all_segs, rb)
-                if ("segments" in changed_keys or ("ring_power" in changed_keys and dev.get("ring_power", True)) or force_all) and has_seg_rgb:
+                    await self.cloud.async_set_segment_colors(
+                        sku, cid, ["#000000"] * len(all_segs), seg_min, seg_max
+                    )
+            else:
+                if has_seg_rgb and (
+                    "segments" in changed_keys
+                    or "ring_power" in changed_keys
+                    or sent_main_rgb
+                    or force_all
+                ):
                     await self.cloud.async_set_segment_colors(
                         sku, cid, list(dev.get("segments") or []), seg_min, seg_max
                     )
+                if has_seg_bri and (
+                    "ring_brightness" in changed_keys
+                    or "ring_power" in changed_keys
+                    or sent_main_rgb
+                    or force_all
+                ):
+                    await self.cloud.async_set_segment_brightness(sku, cid, all_segs, rb)
 
         if is_hybrid:
-            # In hybrid mode, skip LAN if the change was ring-only so local LAN never overwrites the ring
             return not has_whole_change
-
-        # Pure official Cloud mode handles main panel / whole light too
-        if "color_temp_kelvin" in changed_keys and dev.get("color_temp_kelvin"):
-            await self.cloud.async_set_color_temp(sku, cid, int(dev["color_temp_kelvin"]))
-        elif force_all or "main_color" in changed_keys or ("main_power" in changed_keys and dev.get("main_power")):
-            await self.cloud.async_set_color_rgb(sku, cid, str(dev.get("main_color", "#FFB86C")))
-        elif "main_power" in changed_keys and not dev.get("main_power"):
-            await self.cloud.async_set_color_rgb(sku, cid, "#000000")
-
-        if force_all or "brightness" in changed_keys or "main_brightness" in changed_keys:
-            bri = dev.get("main_brightness") if ("main_brightness" in changed_keys or force_all) else dev.get("brightness")
-            if dev.get("power", True) and bri is not None:
-                val = int(bri)
-                if val > 0:
-                    await self.cloud.async_set_brightness(sku, cid, max(1, min(100, val)))
         return True
 
     async def async_apply_cloud_scene(self, device_id: str, scene_name: str) -> dict[str, Any]:
@@ -678,7 +709,7 @@ class GoveeStudioCoordinator:
         dev = self.get_device(device_id)
         if not dev:
             raise KeyError("Device not found")
-        if self._should_use_cloud(dev) and dev.get("protocol_mode") == "cloud":
+        if self._should_use_cloud(dev):
             sku = str(dev["sku"])
             cid = str(dev["cloud_device_id"])
             await self.cloud.async_set_power(sku, cid, True)
@@ -686,12 +717,16 @@ class GoveeStudioCoordinator:
                 seg_min = int(dev.get("segment_min", 0))
                 seg_count = int(dev.get("segment_count", 13))
                 seg_max = int(dev.get("segment_max", seg_min + seg_count - 1))
+                await self.cloud.async_set_color_rgb(sku, cid, "#000000")
                 await self.cloud.async_set_segment_colors(
                     sku,
                     cid,
                     ["#FF0080" if i % 2 == 0 else "#00D2FF" for i in range(seg_count)],
                     seg_min,
                     seg_max,
+                )
+                await self.cloud.async_set_segment_brightness(
+                    sku, cid, list(range(seg_min, seg_max + 1)), 100
                 )
             else:
                 await self.cloud.async_set_color_rgb(sku, cid, "#00D2FF")
@@ -911,17 +946,12 @@ class GoveeStudioCoordinator:
             dev["active_animation_id"] = None
             dev["active_cloud_scene"] = None
             if self._should_use_cloud(dev):
-                is_hybrid = dev.get("protocol_mode") == "hybrid" and bool(dev.get("lan_enabled")) and is_valid_ipv4(str(dev.get("ip") or ""))
                 await self._apply_cloud_state(
                     dev,
-                    {"power", "segments", "ring_power", "ring_brightness", "main_color", "main_power", "main_brightness"},
-                    is_hybrid=False if not is_hybrid else True,
+                    {"power", "brightness", "segments", "ring_power", "ring_brightness", "main_color", "main_power", "main_brightness"},
+                    is_hybrid=False,
                     force_all=True,
                 )
-                if is_hybrid:
-                    await self.lan.apply_device_state(
-                        dev, changed_keys={"power", "main_color", "brightness"}, prev_segments=[]
-                    )
             else:
                 await self.lan.apply_device_state(dev, force_all=True)
             count += 1
