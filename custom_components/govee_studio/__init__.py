@@ -6,7 +6,6 @@ import logging
 import os
 
 from homeassistant.components import frontend, panel_custom
-from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
 
@@ -25,35 +24,58 @@ from .coordinator import GoveeStudioCoordinator
 _LOGGER = logging.getLogger(__name__)
 
 
+async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+    """Set up Govee Studio domain."""
+    hass.data.setdefault(DOMAIN, {})
+    return True
+
+
+async def _async_register_static_frontend(hass: HomeAssistant, frontend_dir: str) -> None:
+    """Register static frontend directory safely across Home Assistant versions."""
+    try:
+        from homeassistant.components.http import StaticPathConfig
+
+        await hass.http.async_register_static_paths(
+            [StaticPathConfig(PANEL_STATIC_URL, frontend_dir, cache_headers=False)]
+        )
+    except (ImportError, AttributeError):
+        hass.http.register_static_path(PANEL_STATIC_URL, frontend_dir, cache_headers=False)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Govee Studio from a config entry."""
-    hass.data.setdefault(DOMAIN, {})
-    default_fps = int(entry.data.get("default_fps", DEFAULT_FPS))
+    domain_data = hass.data.setdefault(DOMAIN, {})
+    default_fps = int(entry.options.get("default_fps", entry.data.get("default_fps", DEFAULT_FPS)))
     coord = GoveeStudioCoordinator(hass, default_fps=default_fps)
     await coord.async_setup()
-    hass.data[DOMAIN]["coordinator"] = coord
+    domain_data["coordinator"] = coord
 
-    # Register authenticated REST API endpoints
-    async_register_views(hass)
+    # Register authenticated REST API endpoints & static assets ONCE per HA lifecycle
+    if not domain_data.get("http_registered"):
+        async_register_views(hass)
+        frontend_dir = os.path.join(os.path.dirname(__file__), "frontend")
+        if os.path.isdir(frontend_dir):
+            try:
+                await _async_register_static_frontend(hass, frontend_dir)
+            except Exception as err:
+                _LOGGER.warning("Govee Studio could not register static path: %s", err)
+        domain_data["http_registered"] = True
 
-    # Register built-in frontend sidebar panel (uses HA auth + dark/light theme natively)
-    frontend_dir = os.path.join(os.path.dirname(__file__), "frontend")
-    await hass.http.async_register_static_paths(
-        [StaticPathConfig(PANEL_STATIC_URL, frontend_dir, cache_headers=False)]
-    )
+    # Register built-in frontend sidebar panel safely (never crash startup if frontend differs)
     try:
-        frontend.async_remove_panel(hass, PANEL_URL_PATH)
-    except Exception:
-        pass
-    await panel_custom.async_register_panel(
-        hass,
-        webcomponent_name="govee-studio-panel",
-        frontend_url_path=PANEL_URL_PATH,
-        sidebar_title=PANEL_TITLE,
-        sidebar_icon=PANEL_ICON,
-        module_url=f"{PANEL_STATIC_URL}/govee-studio-panel.js?v=2.0.2",
-        require_admin=False,
-    )
+        if PANEL_URL_PATH in hass.data.get("frontend_panels", {}):
+            frontend.async_remove_panel(hass, PANEL_URL_PATH)
+        await panel_custom.async_register_panel(
+            hass,
+            webcomponent_name="govee-studio-panel",
+            frontend_url_path=PANEL_URL_PATH,
+            sidebar_title=PANEL_TITLE,
+            sidebar_icon=PANEL_ICON,
+            module_url=f"{PANEL_STATIC_URL}/govee-studio-panel.js?v=2.0.3",
+            require_admin=False,
+        )
+    except Exception as err:
+        _LOGGER.warning("Govee Studio sidebar panel registration failed (entities still active): %s", err)
 
     # Register automation services
     async def _svc_apply_preset(call: ServiceCall) -> None:
@@ -85,14 +107,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.services.async_register(DOMAIN, "scan_lan", _svc_scan_lan)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-
-    if entry.data.get("auto_scan", True):
-        entry.async_create_background_task(
-            hass,
-            coord.async_scan_lan(),
-            "govee_studio_startup_scan",
-        )
-
     return True
 
 
@@ -103,7 +117,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if coord:
         await coord.async_shutdown()
     try:
-        frontend.async_remove_panel(hass, PANEL_URL_PATH)
+        if PANEL_URL_PATH in hass.data.get("frontend_panels", {}):
+            frontend.async_remove_panel(hass, PANEL_URL_PATH)
     except Exception:
         pass
     return unload_ok

@@ -34,7 +34,7 @@ class GoveeStudioConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 title=NAME,
                 data={
                     "default_fps": int(user_input.get("default_fps", DEFAULT_FPS)),
-                    "auto_scan": bool(user_input.get("auto_scan", True)),
+                    "auto_scan": bool(user_input.get("auto_scan", False)),
                 },
             )
 
@@ -43,7 +43,7 @@ class GoveeStudioConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 vol.Optional("default_fps", default=DEFAULT_FPS): vol.All(
                     vol.Coerce(int), vol.Range(min=1, max=20)
                 ),
-                vol.Optional("auto_scan", default=True): bool,
+                vol.Optional("auto_scan", default=False): bool,
             }
         )
         return self.async_show_form(step_id="user", data_schema=schema)
@@ -131,14 +131,11 @@ class GoveeStudioConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     @staticmethod
     @callback
     def async_get_options_flow(config_entry: config_entries.ConfigEntry):
-        return GoveeStudioOptionsFlow(config_entry)
+        return GoveeStudioOptionsFlow()
 
 
 class GoveeStudioOptionsFlow(config_entries.OptionsFlow):
     """Native HA UI to configure Govee API key, scan LAN, add/remove lights, or update settings."""
-
-    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
-        self._entry = config_entry
 
     def _coord(self):
         return self.hass.data[DOMAIN]["coordinator"]
@@ -154,7 +151,7 @@ class GoveeStudioOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             try:
                 await self._coord().async_set_cloud_api_key(str(user_input.get("api_key") or ""))
-                return self.async_create_entry(title="", data=dict(self._entry.options))
+                return self.async_create_entry(title="", data=dict(self.config_entry.options))
             except GoveeCloudError as err:
                 if "401" in str(err) or "valid Govee API key" in str(err):
                     errors["api_key"] = "invalid_api_key"
@@ -185,7 +182,7 @@ class GoveeStudioOptionsFlow(config_entries.OptionsFlow):
                         "lan_enabled": bool(user_input.get("lan_enabled", True)),
                     }
                 )
-                return self.async_create_entry(title="", data=dict(self._entry.options))
+                return self.async_create_entry(title="", data=dict(self.config_entry.options))
             except ValueError:
                 errors["ip"] = "invalid_ip"
 
@@ -221,7 +218,7 @@ class GoveeStudioOptionsFlow(config_entries.OptionsFlow):
     async def async_step_scan_lan(self, user_input: dict[str, Any] | None = None):
         if user_input is not None:
             await self._coord().async_scan_lan()
-            return self.async_create_entry(title="", data=dict(self._entry.options))
+            return self.async_create_entry(title="", data=dict(self.config_entry.options))
         return self.async_show_form(step_id="scan_lan", data_schema=vol.Schema({}))
 
     async def async_step_remove_device(self, user_input: dict[str, Any] | None = None):
@@ -231,7 +228,7 @@ class GoveeStudioOptionsFlow(config_entries.OptionsFlow):
             return self.async_abort(reason="no_devices")
         if user_input is not None:
             await coord.async_delete_device(user_input["device_id"])
-            return self.async_create_entry(title="", data=dict(self._entry.options))
+            return self.async_create_entry(title="", data=dict(self.config_entry.options))
         choices = {d["id"]: f"{d['name']} ({d.get('ip') or d.get('sku')})" for d in devices}
         return self.async_show_form(
             step_id="remove_device",
@@ -247,14 +244,14 @@ class GoveeStudioOptionsFlow(config_entries.OptionsFlow):
             {
                 vol.Optional(
                     "default_fps",
-                    default=self._entry.options.get(
-                        "default_fps", self._entry.data.get("default_fps", DEFAULT_FPS)
+                    default=self.config_entry.options.get(
+                        "default_fps", self.config_entry.data.get("default_fps", DEFAULT_FPS)
                     ),
                 ): vol.All(vol.Coerce(int), vol.Range(min=1, max=20)),
                 vol.Optional(
                     "auto_scan",
-                    default=self._entry.options.get(
-                        "auto_scan", self._entry.data.get("auto_scan", True)
+                    default=self.config_entry.options.get(
+                        "auto_scan", self.config_entry.data.get("auto_scan", False)
                     ),
                 ): bool,
             }

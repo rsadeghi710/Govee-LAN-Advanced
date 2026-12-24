@@ -287,6 +287,7 @@ class GoveeLanClient:
         self._ensure_sender()
         if self._listen_transport is not None:
             return
+        sock: socket.socket | None = None
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -306,7 +307,8 @@ class GoveeLanClient:
                 _LOGGER.warning("Could not join multicast group %s: %s", MULTICAST_ADDR, err)
             sock.setblocking(False)
 
-            transport, _ = await self._loop.create_datagram_endpoint(
+            loop = asyncio.get_running_loop()
+            transport, _ = await loop.create_datagram_endpoint(
                 lambda: _GoveeUdpProtocol(self._handle_discovered),
                 sock=sock,
             )
@@ -314,6 +316,11 @@ class GoveeLanClient:
             self.listen_bound = True
             self.last_error = None
         except OSError as err:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
             self.listen_bound = False
             self.last_error = (
                 f"UDP port {LISTEN_PORT} unavailable ({err}). "

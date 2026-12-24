@@ -198,12 +198,11 @@ class GoveeStudioCoordinator:
                 return
 
     async def async_setup(self) -> None:
-        """Load persistent storage, configure Cloud API client, and bind UDP listener."""
+        """Load persistent storage and configure Cloud API client (no blocking socket binds at boot)."""
         self.data = await self._store.async_load()
         api_key = str(self.data.get("cloud_api_key") or "").strip()
         if api_key:
             self.cloud.set_api_key(api_key)
-        await self.lan.start()
 
     def _ensure_razer_keepalive(self) -> None:
         """Start optional Razer keepalive ONLY as a non-blocking background task when needed."""
