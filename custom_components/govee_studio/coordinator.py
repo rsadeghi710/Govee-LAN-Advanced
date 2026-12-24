@@ -198,30 +198,39 @@ class GoveeStudioCoordinator:
                 return
 
     async def async_setup(self) -> None:
-        """Load persistent storage, configure Cloud API client, bind UDP listener, and start keepalive."""
+        """Load persistent storage, configure Cloud API client, and bind UDP listener."""
         self.data = await self._store.async_load()
         api_key = str(self.data.get("cloud_api_key") or "").strip()
         if api_key:
             self.cloud.set_api_key(api_key)
         await self.lan.start()
+
+    def _ensure_razer_keepalive(self) -> None:
+        """Start optional Razer keepalive ONLY as a non-blocking background task when needed."""
         if self._keepalive_task is None or self._keepalive_task.done():
-            self._keepalive_task = self.hass.async_create_task(self._razer_keepalive_loop())
+            self._keepalive_task = self.hass.async_create_background_task(
+                self._razer_keepalive_loop(),
+                "govee_studio_razer_keepalive",
+            )
 
     async def _razer_keepalive_loop(self) -> None:
         """Refresh static Razer frames only for devices explicitly set to experimental razer mode."""
         try:
             while True:
                 await asyncio.sleep(RAZER_KEEPALIVE_SECONDS)
+                razer_devs = [
+                    dev
+                    for dev in list(self.data["devices"])
+                    if dev.get("protocol_mode") == "razer"
+                    and dev.get("lan_enabled")
+                    and dev.get("power")
+                    and is_valid_ipv4(str(dev.get("ip") or ""))
+                ]
+                if not razer_devs:
+                    return
                 animating = set((self.playback or {}).get("target_device_ids") or [])
-                for dev in list(self.data["devices"]):
-                    if dev["id"] in animating:
-                        continue
-                    if (
-                        dev.get("protocol_mode") == "razer"
-                        and dev.get("lan_enabled")
-                        and dev.get("power")
-                        and is_valid_ipv4(str(dev.get("ip") or ""))
-                    ):
+                for dev in razer_devs:
+                    if dev["id"] not in animating:
                         await self.lan.send_razer_keepalive(dev)
         except asyncio.CancelledError:
             pass
@@ -1064,5 +1073,8 @@ class GoveeStudioCoordinator:
                 self.playback = None
                 self._notify_listeners()
 
-        self._anim_task = self.hass.async_create_task(_runner())
+        self._anim_task = self.hass.async_create_background_task(
+            _runner(),
+            "govee_studio_animation",
+        )
         return self.playback

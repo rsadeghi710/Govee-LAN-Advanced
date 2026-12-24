@@ -41,13 +41,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await hass.http.async_register_static_paths(
         [StaticPathConfig(PANEL_STATIC_URL, frontend_dir, cache_headers=False)]
     )
+    try:
+        frontend.async_remove_panel(hass, PANEL_URL_PATH)
+    except Exception:
+        pass
     await panel_custom.async_register_panel(
         hass,
         webcomponent_name="govee-studio-panel",
         frontend_url_path=PANEL_URL_PATH,
         sidebar_title=PANEL_TITLE,
         sidebar_icon=PANEL_ICON,
-        module_url=f"{PANEL_STATIC_URL}/govee-studio-panel.js?v=2.0.1",
+        module_url=f"{PANEL_STATIC_URL}/govee-studio-panel.js?v=2.0.2",
         require_admin=False,
     )
 
@@ -83,7 +87,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     if entry.data.get("auto_scan", True):
-        hass.async_create_task(coord.async_scan_lan())
+        entry.async_create_background_task(
+            hass,
+            coord.async_scan_lan(),
+            "govee_studio_startup_scan",
+        )
 
     return True
 
