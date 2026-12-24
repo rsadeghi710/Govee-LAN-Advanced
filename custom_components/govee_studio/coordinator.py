@@ -461,6 +461,8 @@ class GoveeStudioCoordinator:
         *,
         is_hybrid: bool,
         force_all: bool = False,
+        prev_segments: list[str] | None = None,
+        was_in_scene: bool = False,
     ) -> bool:
         """Send hardware-verified official API commands for H60A1 and other Govee fixtures.
 
@@ -500,14 +502,17 @@ class GoveeStudioCoordinator:
         has_main_change = force_all or bool(changed_keys & main_keys)
         has_ring_change = force_all or bool(changed_keys & ring_keys)
 
-        # Turning fixture completely off
-        if "power" in changed_keys and not dev.get("power"):
+        # Turning fixture completely off (or master brightness dragged to 0)
+        if ("power" in changed_keys and not dev.get("power")) or (
+            "brightness" in changed_keys and int(dev.get("brightness", 100)) <= 0
+        ):
+            dev["power"] = False
             if not is_hybrid or not (dev.get("lan_enabled") and is_valid_ipv4(str(dev.get("ip") or ""))):
                 await self.cloud.async_set_power(sku, cid, False)
                 return True
             return False
 
-        # Turning fixture on
+        # Turning fixture on (only send powerSwitch=1 if power actually changed or forced)
         if ("power" in changed_keys and dev.get("power")) or force_all:
             if not is_hybrid:
                 await self.cloud.async_set_power(sku, cid, True)
@@ -519,7 +524,7 @@ class GoveeStudioCoordinator:
                 if val > 0:
                     await self.cloud.async_set_brightness(sku, cid, max(1, min(100, val)))
 
-        # Color temperature (Illuminate mode)
+        # Color temperature (native hardware Illuminate white mode 2200K-6500K)
         if "color_temp_kelvin" in changed_keys and dev.get("color_temp_kelvin"):
             if not is_hybrid:
                 await self.cloud.async_set_color_temp(sku, cid, int(dev["color_temp_kelvin"]))
@@ -552,8 +557,31 @@ class GoveeStudioCoordinator:
                     or sent_main_rgb
                     or force_all
                 ):
+                    cur_segs = list(dev.get("segments") or [])
+                    only_indices: list[int] | None = None
+                    # Diff-only when user tweaked specific ring segments without rewriting main/scene
+                    if (
+                        prev_segments is not None
+                        and not sent_main_rgb
+                        and not force_all
+                        and not was_in_scene
+                        and "ring_power" not in changed_keys
+                        and len(prev_segments) == len(cur_segs)
+                    ):
+                        diffs = [
+                            i
+                            for i, (old_c, new_c) in enumerate(zip(prev_segments, cur_segs))
+                            if str(old_c).upper() != str(new_c).upper()
+                        ]
+                        if diffs:
+                            only_indices = diffs
                     await self.cloud.async_set_segment_colors(
-                        sku, cid, list(dev.get("segments") or []), seg_min, seg_max
+                        sku,
+                        cid,
+                        cur_segs,
+                        seg_min,
+                        seg_max,
+                        only_indices=only_indices,
                     )
                 if has_seg_bri and (
                     "ring_brightness" in changed_keys
@@ -834,6 +862,7 @@ class GoveeStudioCoordinator:
 
         changed_keys: set[str] = set()
         prev_segments = list(dev.get("segments") or [])
+        was_in_scene = bool(dev.get("active_cloud_scene") or dev.get("color_temp_kelvin"))
 
         for key in (
             "power",
@@ -845,7 +874,7 @@ class GoveeStudioCoordinator:
             "main_color",
         ):
             if key in patch:
-                if dev.get(key) != patch[key]:
+                if dev.get(key) != patch[key] or (was_in_scene and key in ("main_color", "ring_power", "main_power")):
                     changed_keys.add(key)
                 dev[key] = patch[key]
         if "color_temp_kelvin" in patch:
@@ -853,7 +882,7 @@ class GoveeStudioCoordinator:
             changed_keys.add("color_temp_kelvin")
         if "segments" in patch and isinstance(patch["segments"], list):
             new_segs = _resize_colors(patch["segments"], int(dev["segment_count"]), dev["main_color"])
-            if new_segs != prev_segments:
+            if new_segs != prev_segments or was_in_scene:
                 changed_keys.add("segments")
             dev["segments"] = new_segs
             if "color_temp_kelvin" not in patch:
@@ -887,7 +916,7 @@ class GoveeStudioCoordinator:
         if "segment_count" in patch:
             dev["segment_count"] = max(1, min(40, int(dev["segment_count"])))
             dev["segments"] = _resize_colors(dev["segments"], int(dev["segment_count"]), dev["main_color"])
-        if any(k in patch for k in ("segments", "main_color", "color_temp_kelvin")):
+        if any(k in patch for k in ("segments", "main_color", "color_temp_kelvin", "ring_power", "main_power")):
             dev["active_preset_id"] = None
             dev["active_cloud_scene"] = None
 
@@ -905,12 +934,20 @@ class GoveeStudioCoordinator:
             "main_zone_position",
             "razer_gradient",
         }
-        active_changes = changed_keys or (set(patch.keys()) & control_keys)
+        # Never fire redundant powerSwitch=1 if device was already on and user only tweaked color/segments
+        fallback_keys = (set(patch.keys()) & control_keys)
+        if dev.get("power") and "power" not in changed_keys and len(fallback_keys) > 1:
+            fallback_keys = fallback_keys - {"power"}
+        active_changes = changed_keys or fallback_keys
         if set(patch.keys()) & control_keys:
             if self._should_use_cloud(dev):
                 is_hybrid = dev.get("protocol_mode") == "hybrid" and bool(dev.get("lan_enabled")) and is_valid_ipv4(str(dev.get("ip") or ""))
                 skip_lan = await self._apply_cloud_state(
-                    dev, active_changes, is_hybrid=is_hybrid
+                    dev,
+                    active_changes,
+                    is_hybrid=is_hybrid,
+                    prev_segments=prev_segments,
+                    was_in_scene=was_in_scene,
                 )
                 if is_hybrid and not skip_lan:
                     lan_keys = active_changes - {"segments", "ring_power", "ring_brightness"}
@@ -939,6 +976,7 @@ class GoveeStudioCoordinator:
         for dev in self.data["devices"]:
             if dev["id"] not in targets:
                 continue
+            was_on = bool(dev.get("power", False))
             dev["power"] = True
             dev["color_temp_kelvin"] = None
             dev["segments"] = _resize_colors(
@@ -954,11 +992,15 @@ class GoveeStudioCoordinator:
             dev["active_animation_id"] = None
             dev["active_cloud_scene"] = None
             if self._should_use_cloud(dev):
+                preset_keys = {"segments", "ring_power", "ring_brightness", "main_color", "main_power", "main_brightness"}
+                if not was_on:
+                    preset_keys.add("power")
                 await self._apply_cloud_state(
                     dev,
-                    {"power", "brightness", "segments", "ring_power", "ring_brightness", "main_color", "main_power", "main_brightness"},
+                    preset_keys,
                     is_hybrid=False,
-                    force_all=True,
+                    force_all=False,
+                    was_in_scene=True,
                 )
             else:
                 await self.lan.apply_device_state(dev, force_all=True)

@@ -1,19 +1,42 @@
-/* Govee Studio — Native Home Assistant Custom Sidebar Panel (v2.0.1) */
+/* Govee Studio — Native Home Assistant Custom Sidebar Panel (v2.0.4) */
 
 const WARM_WHITES = [
-  { k: '2.2k', name: 'Candlelight', hex: '#FF9338' },
-  { k: '2.5k', name: 'Soft Amber', hex: '#FFA64D' },
-  { k: '2.7k', name: 'Warm White', hex: '#FFB86C' },
-  { k: '3.0k', name: 'Halogen', hex: '#FFC98B' },
-  { k: '3.5k', name: 'Neutral', hex: '#FFDDB0' },
-  { k: '4.0k', name: 'Crisp', hex: '#FFECD2' },
-  { k: '5.0k', name: 'Daylight', hex: '#FFF6E8' },
+  { k: '2.2k', kelvin: 2200, name: 'Candlelight', hex: '#FF9338' },
+  { k: '2.5k', kelvin: 2500, name: 'Soft Amber', hex: '#FFA64D' },
+  { k: '2.7k', kelvin: 2700, name: 'Warm White', hex: '#FFB86C' },
+  { k: '3.0k', kelvin: 3000, name: 'Halogen', hex: '#FFC98B' },
+  { k: '3.5k', kelvin: 3500, name: 'Neutral', hex: '#FFDDB0' },
+  { k: '4.0k', kelvin: 4000, name: 'Crisp', hex: '#FFECD2' },
+  { k: '5.0k', kelvin: 5000, name: 'Daylight', hex: '#FFF6E8' },
 ];
 
+const VIVID_SWATCHES = [
+  { name: 'Red', hex: '#FF1E1E' },
+  { name: 'Orange', hex: '#FF7A00' },
+  { name: 'Yellow', hex: '#FFD400' },
+  { name: 'Green', hex: '#00E676' },
+  { name: 'Cyan', hex: '#00E5FF' },
+  { name: 'Blue', hex: '#1E6BFF' },
+  { name: 'Purple', hex: '#9D00FF' },
+  { name: 'Pink', hex: '#FF0080' },
+];
+
+const ILLUMINATE_WHITES = [
+  { label: '2200K', kelvin: 2200 },
+  { label: '2700K', kelvin: 2700 },
+  { label: '3500K', kelvin: 3500 },
+  { label: '4500K', kelvin: 4500 },
+  { label: '6500K', kelvin: 6500 },
+];
+
+// 6-band rainbow stays well under Govee Cloud OpenAPI rate limits (6 calls max)
 const RAINBOW_RING = [
-  '#FF0080', '#FF00FF', '#9D00FF', '#4B00FF', '#0066FF',
-  '#00CCFF', '#00FFCC', '#00FF66', '#80FF00', '#FFEE00',
-  '#FF9900', '#FF3300', '#FF0040',
+  '#FF0040', '#FF0040',
+  '#FF8800', '#FF8800',
+  '#FFE600', '#FFE600',
+  '#00E676', '#00E676',
+  '#00B8FF', '#00B8FF',
+  '#9D00FF', '#9D00FF', '#FF0040',
 ];
 
 function esc(value) {
@@ -92,6 +115,7 @@ class GoveeStudioPanel extends HTMLElement {
     this._activeAnimId = '';
     this._activeKfIdx = 0;
     this._showAddDevice = false;
+    this._showSavePreset = false;
     this._editingDevId = '';
     this._scanning = false;
   }
@@ -176,8 +200,11 @@ class GoveeStudioPanel extends HTMLElement {
           this._notify(`Update failed: ${err?.message || err}`);
         }
       }
-      this._render();
-    }, 90);
+      const activeTag = this.shadowRoot?.activeElement?.tagName;
+      if (activeTag !== 'INPUT' && activeTag !== 'SELECT') {
+        this._render();
+      }
+    }, 110);
   }
 
   _styles() {
@@ -422,6 +449,15 @@ class GoveeStudioPanel extends HTMLElement {
         </div>
       </div>
 
+      ${this._showSavePreset ? `
+        <div class="card" style="margin-bottom:12px">
+          <div class="row">
+            <input type="text" id="preset-name-input" value="${esc(dev.name)} Look" placeholder="Preset name..." style="flex:1;min-width:180px"/>
+            <button class="btn primary" id="confirm-save-preset">Save</button>
+            <button class="btn" id="cancel-save-preset">Cancel</button>
+          </div>
+        </div>` : ''}
+
       <div class="grid">
         <div class="card">
           <div class="row between">
@@ -445,7 +481,7 @@ class GoveeStudioPanel extends HTMLElement {
               <button class="btn" id="op-rainbow">Rainbow Ring</button>
               ${isSpinning
                 ? `<button class="btn active" id="stop-anim-inline">Stop Spin</button>`
-                : `<button class="btn primary" id="spin-rainbow">Spin Rainbow</button>`}
+                : `<button class="btn primary" id="spin-rainbow">${isCloudMode || isHybridMode ? 'Rainbow Scene' : 'Spin Rainbow'}</button>`}
             </div>
           </div>` : ''}
           <div class="row" style="margin-bottom:8px">
@@ -456,32 +492,39 @@ class GoveeStudioPanel extends HTMLElement {
             <button class="btn" id="op-mirror">Mirror</button>
           </div>
           <div class="slider-row">
-            <label><div class="row between muted"><span>Master</span><span class="mono">${dev.brightness}%</span></div>
+            <label><div class="row between muted"><span>Master</span><span class="mono" data-lbl="master">${dev.brightness}%</span></div>
               <input type="range" min="0" max="100" value="${dev.brightness}" id="sl-master"/></label>
             ${isDual ? `
-            <label><div class="row between muted"><span>Outer Ring</span><span class="mono">${dev.ring_brightness}%</span></div>
+            <label><div class="row between muted"><span>Outer Ring</span><span class="mono" data-lbl="ring">${dev.ring_brightness}%</span></div>
               <input type="range" min="0" max="100" value="${dev.ring_brightness}" id="sl-ring"/></label>
-            <label><div class="row between muted"><span>Main Panel</span><span class="mono">${dev.main_brightness}%</span></div>
+            <label><div class="row between muted"><span>Main Panel</span><span class="mono" data-lbl="main">${dev.main_brightness}%</span></div>
               <input type="range" min="0" max="100" value="${dev.main_brightness}" id="sl-main"/></label>` : ''}
           </div>
         </div>
 
         <div class="card">
           <div style="font-size:15px;font-weight:600;margin-bottom:12px">Color & Warm White Calibration</div>
-          <div class="row" style="margin-bottom:14px">
+          <div class="row" style="margin-bottom:12px">
             <input type="color" id="color-input" value="${esc(this._pickerColor)}" style="width:54px;height:42px;border:none;background:transparent;cursor:pointer"/>
             <div style="flex:1">
               <div style="font-size:13px;font-weight:600">${this._mainSel && !this._selectedSegs.length ? 'Main Panel' : `${this._selectedSegs.length} segment(s)${this._mainSel ? ' + Main' : ''}`}</div>
               <div class="muted mono">${esc(this._pickerColor)}</div>
             </div>
           </div>
-          <div class="muted" style="font-weight:600">Warm White RGB Swatches (2200K–5000K)</div>
+          <div class="row" style="gap:6px;margin-bottom:12px">
+            ${VIVID_SWATCHES.map((s) => `<button title="${s.name}" data-ww="${s.hex}" style="width:26px;height:26px;border-radius:6px;border:1px solid rgba(255,255,255,0.25);background:${s.hex};cursor:pointer"></button>`).join('')}
+          </div>
+          <div class="muted" style="font-weight:600">Warm White RGB Swatches (Ring or Main)</div>
           <div class="ww-grid">
             ${WARM_WHITES.map((w) => `<button class="ww" data-ww="${w.hex}" title="${w.name}"><span class="ww-chip" style="background:${w.hex}"></span><span class="mono">${w.k}</span></button>`).join('')}
           </div>
+          <div class="muted" style="font-weight:600;margin-top:12px">True Illuminate White (Whole Light)</div>
+          <div class="row" style="margin-top:6px">
+            ${ILLUMINATE_WHITES.map((w) => `<button class="btn ${dev.color_temp_kelvin === w.kelvin ? 'active' : ''}" data-kelvin="${w.kelvin}" style="padding:5px 9px">${w.label}</button>`).join('')}
+          </div>
           ${isDual && (isCloudMode || isHybridMode) ? `<div class="muted" style="margin-top:10px;line-height:1.45">Official Govee API active — Ring segments use <span class="mono">segmentedColorRgb</span> / <span class="mono">segmentedBrightness</span> independently.</div>` : ''}
           ${isDual && dev.protocol_mode === 'standard' ? `<div class="muted" style="margin-top:10px;line-height:1.45">Standard local LAN controls the whole fixture only. Connect your free <strong>Govee API key</strong> in the Devices tab for independent 13-segment ring control and Govee app scenes.</div>` : ''}
-          <div class="muted" style="margin-top:16px;font-weight:600">Quick Presets</div>
+          <div class="muted" style="margin-top:14px;font-weight:600">Quick Presets</div>
           <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
             ${this._presets.slice(0, 6).map((p) => `
               <button class="btn row between" data-apply-preset="${esc(p.id)}" style="width:100%;text-align:left">
@@ -515,7 +558,7 @@ class GoveeStudioPanel extends HTMLElement {
               <span>${esc(s.name)}</span>
             </button>`;
           }).join('')}
-        </div>` : ''}
+        </div>` : scenes.length ? `<div class="muted" style="margin-top:10px">Govee's OpenAPI returned 0 ${esc(this._sceneFilter)} items for ${esc(dev.sku)}. For H60A1, Govee often omits Finger-Sketch/Group DIYs from the API — save your look as a <strong>Snapshot</strong> on the individual light page in the Govee Home app and click <strong>Sync Scenes Now</strong> in Devices.</div>` : ''}
       </div>`;
   }
 
@@ -804,17 +847,23 @@ class GoveeStudioPanel extends HTMLElement {
     );
     sr.querySelectorAll('[data-apply-scene]').forEach((el) =>
       el.addEventListener('click', async () => {
-        const d = this._activeDevice();
-        if (!d) return;
+        const ids = this._targetIds();
+        if (!ids.length) return;
         const name = el.dataset.applyScene;
-        try {
-          const res = await this._api('POST', `devices/${d.id}/scene`, { name });
-          if (res?.device) Object.assign(d, res.device);
-          if (res?.cloud) this._cloud = res.cloud;
-          this._notify(`Activated "${name}"`);
-        } catch (err) {
-          this._notify(`Scene failed: ${err?.message || err}`);
+        let okCount = 0;
+        let lastErr = '';
+        for (const id of ids) {
+          try {
+            const res = await this._api('POST', `devices/${id}/scene`, { name });
+            const target = this._devices.find((x) => x.id === id);
+            if (target && res?.device) Object.assign(target, res.device);
+            if (res?.cloud) this._cloud = res.cloud;
+            okCount += 1;
+          } catch (err) {
+            lastErr = err?.message || String(err);
+          }
         }
+        this._notify(okCount ? `Activated "${name}" on ${okCount} light(s)` : `Scene failed: ${lastErr}`);
       })
     );
 
@@ -859,24 +908,40 @@ class GoveeStudioPanel extends HTMLElement {
     sr.querySelector('#spin-rainbow')?.addEventListener('click', async () => {
       const d = this._activeDevice();
       if (!d) return;
+      const isCloud = d.protocol_mode === 'cloud' || d.protocol_mode === 'hybrid';
+      const hasRainbowScene = (d.cloud_scenes || []).some((s) => String(s.name || '').toLowerCase() === 'rainbow');
+      if (isCloud && hasRainbowScene) {
+        const ids = this._targetIds();
+        try {
+          for (const id of ids) {
+            const res = await this._api('POST', `devices/${id}/scene`, { name: 'Rainbow' });
+            const target = this._devices.find((x) => x.id === id);
+            if (target && res?.device) Object.assign(target, res.device);
+          }
+          this._notify('Started Govee Rainbow scene (smooth hardware animation).');
+        } catch (err) {
+          this._notify(`Rainbow scene failed: ${err?.message || err}`);
+        }
+        return;
+      }
       const anim = this._animations.find((a) => a.id === 'anim_rainbow_spin') || this._animations[0];
       if (!anim) return;
       try {
         const res = await this._api('POST', `animations/${anim.id}/play`, { device_ids: this._targetIds() });
         this._playback = res.playback;
-        this._notify(
-          d.protocol_mode === 'cloud' || d.protocol_mode === 'hybrid'
-            ? `Playing "${anim.name}" (rate-limited for official Cloud API). For smoother motion, use a Govee App Scene below.`
-            : `Playing "${anim.name}"`
-        );
+        this._notify(`Playing "${anim.name}"`);
       } catch (err) {
         this._notify(`Failed: ${err?.message || err}`);
       }
     });
     sr.querySelector('#stop-anim-inline')?.addEventListener('click', async () => {
-      await this._api('POST', 'animations/stop', {});
-      this._playback = null;
-      this._notify('Stopped animation');
+      try {
+        await this._api('POST', 'animations/stop', {});
+        this._playback = null;
+        this._notify('Stopped animation');
+      } catch (err) {
+        this._notify(`Stop failed: ${err?.message || err}`);
+      }
     });
     sr.querySelectorAll('[data-test-dev]').forEach((el) =>
       el.addEventListener('click', async () => {
@@ -954,6 +1019,12 @@ class GoveeStudioPanel extends HTMLElement {
 
     sr.querySelector('#color-input')?.addEventListener('change', (e) => applyColor(e.target.value));
     sr.querySelectorAll('[data-ww]').forEach((el) => el.addEventListener('click', () => applyColor(el.dataset.ww)));
+    sr.querySelectorAll('[data-kelvin]').forEach((el) =>
+      el.addEventListener('click', () => {
+        const k = Number(el.dataset.kelvin);
+        if (k) this._pushState(this._targetIds(), { power: true, color_temp_kelvin: k });
+      })
+    );
 
     sr.querySelector('#op-rotate')?.addEventListener('click', () => {
       const d = this._activeDevice();
@@ -975,48 +1046,78 @@ class GoveeStudioPanel extends HTMLElement {
       const next = d.segments.map((_, i) => lerpHex(a, b, i / (d.segments.length - 1)));
       this._pushState(this._targetIds(), { segments: next });
     });
-    sr.querySelector('#sl-master')?.addEventListener('change', (e) =>
-      this._pushState(this._targetIds(), { brightness: Number(e.target.value) })
-    );
-    sr.querySelector('#sl-ring')?.addEventListener('change', (e) =>
-      this._pushState(this._targetIds(), { ring_brightness: Number(e.target.value) })
-    );
-    sr.querySelector('#sl-main')?.addEventListener('change', (e) =>
-      this._pushState(this._targetIds(), { main_brightness: Number(e.target.value) })
-    );
+    const wireSlider = (id, lblKey, field) => {
+      const sl = sr.querySelector(`#${id}`);
+      if (!sl) return;
+      sl.addEventListener('input', (e) => {
+        const lbl = sr.querySelector(`[data-lbl="${lblKey}"]`);
+        if (lbl) lbl.textContent = `${e.target.value}%`;
+      });
+      sl.addEventListener('change', (e) =>
+        this._pushState(this._targetIds(), { [field]: Number(e.target.value) })
+      );
+    };
+    wireSlider('sl-master', 'master', 'brightness');
+    wireSlider('sl-ring', 'ring', 'ring_brightness');
+    wireSlider('sl-main', 'main', 'main_brightness');
 
-    sr.querySelector('#save-preset-btn')?.addEventListener('click', async () => {
+    sr.querySelector('#save-preset-btn')?.addEventListener('click', () => {
+      this._showSavePreset = !this._showSavePreset;
+      this._render();
+    });
+    sr.querySelector('#cancel-save-preset')?.addEventListener('click', () => {
+      this._showSavePreset = false;
+      this._render();
+    });
+    sr.querySelector('#confirm-save-preset')?.addEventListener('click', async () => {
       const d = this._activeDevice();
       if (!d) return;
-      const name = prompt('Name for this preset:', `${d.name} Look`);
-      if (!name) return;
-      const created = await this._api('POST', 'presets', {
-        name,
-        category: 'static',
-        layout_type: d.layout_type,
-        ring_colors: d.segments,
-        main_color: d.main_color,
-        ring_brightness: d.ring_brightness,
-        main_brightness: d.main_brightness,
-        ring_power: d.ring_power !== false,
-        main_power: d.main_power !== false,
-      });
-      this._presets.unshift(created);
-      this._notify(`Saved preset "${name}"`);
+      const name = (sr.querySelector('#preset-name-input')?.value || '').trim();
+      if (!name) {
+        this._notify('Please enter a name for the preset.');
+        return;
+      }
+      try {
+        const created = await this._api('POST', 'presets', {
+          name,
+          category: 'static',
+          layout_type: d.layout_type,
+          ring_colors: d.segments,
+          main_color: d.main_color,
+          ring_brightness: d.ring_brightness,
+          main_brightness: d.main_brightness,
+          ring_power: d.ring_power !== false,
+          main_power: d.main_power !== false,
+        });
+        this._presets.unshift(created);
+        this._showSavePreset = false;
+        this._notify(`Saved preset "${name}"`);
+      } catch (err) {
+        this._notify(`Save preset failed: ${err?.message || err}`);
+      }
     });
 
     sr.querySelectorAll('[data-apply-preset]').forEach((el) =>
       el.addEventListener('click', async () => {
-        const res = await this._api('POST', `presets/${el.dataset.applyPreset}/apply`, { device_ids: this._targetIds() });
-        this._devices = res.devices || this._devices;
-        this._notify('Applied preset');
+        try {
+          const res = await this._api('POST', `presets/${el.dataset.applyPreset}/apply`, { device_ids: this._targetIds() });
+          this._devices = res.devices || this._devices;
+          if (res?.cloud) this._cloud = res.cloud;
+          this._notify('Applied preset');
+        } catch (err) {
+          this._notify(`Apply preset failed: ${err?.message || err}`);
+        }
       })
     );
     sr.querySelectorAll('[data-del-preset]').forEach((el) =>
       el.addEventListener('click', async () => {
-        await this._api('DELETE', `presets/${el.dataset.delPreset}`);
-        this._presets = this._presets.filter((p) => p.id !== el.dataset.delPreset);
-        this._render();
+        try {
+          await this._api('DELETE', `presets/${el.dataset.delPreset}`);
+          this._presets = this._presets.filter((p) => p.id !== el.dataset.delPreset);
+          this._render();
+        } catch (err) {
+          this._notify(`Delete preset failed: ${err?.message || err}`);
+        }
       })
     );
 
@@ -1081,20 +1182,32 @@ class GoveeStudioPanel extends HTMLElement {
       a.fps = Number(sr.querySelector('#anim-fps')?.value || 8);
       a.interpolation = sr.querySelector('#anim-interp')?.value || 'wave';
       a.ring_only = Boolean(sr.querySelector('#anim-ring-only')?.checked);
-      await this._api('POST', 'animations', a);
-      this._notify(`Saved "${a.name}"`);
+      try {
+        await this._api('POST', 'animations', a);
+        this._notify(`Saved "${a.name}"`);
+      } catch (err) {
+        this._notify(`Save animation failed: ${err?.message || err}`);
+      }
     });
     sr.querySelector('#play-anim')?.addEventListener('click', async () => {
       const a = getAnim();
       if (!a) return;
-      const res = await this._api('POST', `animations/${a.id}/play`, { device_ids: this._targetIds() });
-      this._playback = res.playback;
-      this._notify(`Playing "${a.name}"`);
+      try {
+        const res = await this._api('POST', `animations/${a.id}/play`, { device_ids: this._targetIds() });
+        this._playback = res.playback;
+        this._notify(`Playing "${a.name}"`);
+      } catch (err) {
+        this._notify(`Play failed: ${err?.message || err}`);
+      }
     });
     sr.querySelector('#stop-anim')?.addEventListener('click', async () => {
-      await this._api('POST', 'animations/stop', {});
-      this._playback = null;
-      this._notify('Stopped animation');
+      try {
+        await this._api('POST', 'animations/stop', {});
+        this._playback = null;
+        this._notify('Stopped animation');
+      } catch (err) {
+        this._notify(`Stop failed: ${err?.message || err}`);
+      }
     });
 
     // Cloud API events
@@ -1210,9 +1323,15 @@ class GoveeStudioPanel extends HTMLElement {
       el.addEventListener('click', async () => {
         const d = this._devices.find((x) => x.id === el.dataset.lan);
         if (!d) return;
+        const prev = d.lan_enabled;
         d.lan_enabled = !d.lan_enabled;
-        await this._api('PUT', `devices/${d.id}`, { lan_enabled: d.lan_enabled });
-        this._notify(`${d.name} LAN ${d.lan_enabled ? 'On' : 'Off'}`);
+        try {
+          await this._api('PUT', `devices/${d.id}`, { lan_enabled: d.lan_enabled });
+          this._notify(`${d.name} LAN ${d.lan_enabled ? 'On' : 'Off'}`);
+        } catch (err) {
+          d.lan_enabled = prev;
+          this._notify(`Failed: ${err?.message || err}`);
+        }
       })
     );
     sr.querySelectorAll('[data-proto]').forEach((el) =>
@@ -1233,13 +1352,19 @@ class GoveeStudioPanel extends HTMLElement {
     );
     sr.querySelectorAll('[data-del-dev]').forEach((el) =>
       el.addEventListener('click', async () => {
-        await this._api('DELETE', `devices/${el.dataset.delDev}`);
-        this._devices = this._devices.filter((d) => d.id !== el.dataset.delDev);
-        if (this._activeId === el.dataset.delDev) this._activeId = this._devices[0]?.id || '';
-        this._render();
+        try {
+          await this._api('DELETE', `devices/${el.dataset.delDev}`);
+          this._devices = this._devices.filter((d) => d.id !== el.dataset.delDev);
+          if (this._activeId === el.dataset.delDev) this._activeId = this._devices[0]?.id || '';
+          this._render();
+        } catch (err) {
+          this._notify(`Remove failed: ${err?.message || err}`);
+        }
       })
     );
   }
 }
 
-customElements.define('govee-studio-panel', GoveeStudioPanel);
+if (!customElements.get('govee-studio-panel')) {
+  customElements.define('govee-studio-panel', GoveeStudioPanel);
+}

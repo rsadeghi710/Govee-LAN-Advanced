@@ -104,13 +104,17 @@ def parse_capabilities(capabilities: list[dict[str, Any]]) -> dict[str, Any]:
                             parsed["segment_min"] = mn
                             parsed["segment_max"] = mn + eff_count - 1
                             parsed["segment_count"] = eff_count
-        elif cap_type == "devices.capabilities.dynamic_scene" and instance == "snapshot":
+        elif cap_type in (
+            "devices.capabilities.dynamic_scene",
+            "devices.capabilities.diy_color_setting",
+        ) and instance in ("snapshot", "diyScene", "lightScene"):
+            kind = "snapshot" if instance == "snapshot" else ("diy" if instance == "diyScene" else "scene")
             for opt in params.get("options") or []:
                 if isinstance(opt, dict) and opt.get("name") and opt.get("value") is not None:
                     parsed["snapshots"].append(
                         {
                             "name": str(opt["name"]),
-                            "kind": "snapshot",
+                            "kind": kind,
                             "type": cap_type,
                             "instance": instance,
                             "value": opt["value"],
@@ -224,6 +228,43 @@ class GoveeCloudClient:
             )
         return results
 
+    @staticmethod
+    def _extract_scene_options(resp: dict[str, Any], default_kind: str) -> list[dict[str, Any]]:
+        """Extract dynamic/DIY/snapshot options from either payload.capabilities or data.capabilities."""
+        container = resp.get("payload") or resp.get("data") or {}
+        if not isinstance(container, dict):
+            return []
+        scenes: list[dict[str, Any]] = []
+        for cap in container.get("capabilities") or []:
+            if not isinstance(cap, dict):
+                continue
+            cap_type = str(
+                cap.get("type")
+                or (
+                    "devices.capabilities.diy_color_setting"
+                    if default_kind == "diy"
+                    else "devices.capabilities.dynamic_scene"
+                )
+            )
+            instance = str(cap.get("instance") or ("diyScene" if default_kind == "diy" else "lightScene"))
+            kind = (
+                "diy"
+                if instance == "diyScene" or "diy" in cap_type.lower()
+                else ("snapshot" if instance == "snapshot" else default_kind)
+            )
+            for opt in (cap.get("parameters") or {}).get("options") or []:
+                if isinstance(opt, dict) and opt.get("name") and opt.get("value") is not None:
+                    scenes.append(
+                        {
+                            "name": str(opt["name"]),
+                            "kind": kind,
+                            "type": cap_type,
+                            "instance": instance,
+                            "value": opt["value"],
+                        }
+                    )
+        return scenes
+
     async def async_get_scenes(self, sku: str, device_id: str) -> list[dict[str, Any]]:
         """Fetch official dynamic light scenes (lightScene) for one device."""
         body = {
@@ -235,25 +276,7 @@ class GoveeCloudClient:
         except GoveeCloudError as err:
             _LOGGER.debug("Could not fetch scenes for %s (%s): %s", sku, device_id, err)
             return []
-        payload = resp.get("payload") or {}
-        scenes: list[dict[str, Any]] = []
-        for cap in payload.get("capabilities") or []:
-            if not isinstance(cap, dict):
-                continue
-            cap_type = str(cap.get("type") or "devices.capabilities.dynamic_scene")
-            instance = str(cap.get("instance") or "lightScene")
-            for opt in (cap.get("parameters") or {}).get("options") or []:
-                if isinstance(opt, dict) and opt.get("name") and opt.get("value") is not None:
-                    scenes.append(
-                        {
-                            "name": str(opt["name"]),
-                            "kind": "scene",
-                            "type": cap_type,
-                            "instance": instance,
-                            "value": opt["value"],
-                        }
-                    )
-        return scenes
+        return self._extract_scene_options(resp, "scene")
 
     async def async_get_diy_scenes(self, sku: str, device_id: str) -> list[dict[str, Any]]:
         """Fetch user-created DIY scenes (diyScene) from the Govee Home app."""
@@ -266,25 +289,7 @@ class GoveeCloudClient:
         except GoveeCloudError as err:
             _LOGGER.debug("Could not fetch DIY scenes for %s (%s): %s", sku, device_id, err)
             return []
-        payload = resp.get("payload") or {}
-        scenes: list[dict[str, Any]] = []
-        for cap in payload.get("capabilities") or []:
-            if not isinstance(cap, dict):
-                continue
-            cap_type = str(cap.get("type") or "devices.capabilities.diy_color_setting")
-            instance = str(cap.get("instance") or "diyScene")
-            for opt in (cap.get("parameters") or {}).get("options") or []:
-                if isinstance(opt, dict) and opt.get("name") and opt.get("value") is not None:
-                    scenes.append(
-                        {
-                            "name": str(opt["name"]),
-                            "kind": "diy",
-                            "type": cap_type,
-                            "instance": instance,
-                            "value": opt["value"],
-                        }
-                    )
-        return scenes
+        return self._extract_scene_options(resp, "diy")
 
     async def async_send_capability(
         self,
@@ -358,16 +363,55 @@ class GoveeCloudClient:
         segment_colors: list[str],
         segment_min: int = 0,
         segment_max: int = 12,
+        *,
+        only_indices: list[int] | None = None,
+        max_groups: int = 6,
     ) -> int:
-        """Group segments with the same color into minimal official segmentedColorRgb calls."""
-        grouped: dict[int, list[int]] = {}
+        """Group segments with the same color into minimal official segmentedColorRgb calls.
+
+        When `only_indices` is provided (e.g. user clicked 1–3 segments), sends ONLY those
+        changed segments (1 API call instead of 13). When a full multi-color ring has more
+        than `max_groups` unique colors, merges nearest colors into at most `max_groups`
+        bands so Govee's OpenAPI rate limit is never tripped on a single click.
+        """
         max_allowed = max(segment_min, segment_max)
+        allowed_idx = set(only_indices) if only_indices is not None else None
+        pairs: list[tuple[int, int]] = []
         for idx, hex_color in enumerate(segment_colors):
+            if allowed_idx is not None and idx not in allowed_idx:
+                continue
             seg_idx = segment_min + idx
             if seg_idx > max_allowed:
                 break
-            rgb_int = hex_to_rgb_int(hex_color)
+            pairs.append((seg_idx, hex_to_rgb_int(hex_color)))
+
+        if not pairs:
+            return 0
+
+        grouped: dict[int, list[int]] = {}
+        for seg_idx, rgb_int in pairs:
             grouped.setdefault(rgb_int, []).append(seg_idx)
+
+        # Quantize down to at most `max_groups` evenly spaced representative colors when needed
+        if max_groups > 0 and len(grouped) > max_groups:
+            n = len(pairs)
+            anchors = [
+                pairs[min(n - 1, round(i * (n - 1) / max(1, max_groups - 1)))][1]
+                for i in range(max_groups)
+            ]
+            # Deduplicate anchors while keeping order
+            unique_anchors = list(dict.fromkeys(anchors))
+
+            def _dist(c1: int, c2: int) -> int:
+                dr = ((c1 >> 16) & 0xFF) - ((c2 >> 16) & 0xFF)
+                dg = ((c1 >> 8) & 0xFF) - ((c2 >> 8) & 0xFF)
+                db = (c1 & 0xFF) - (c2 & 0xFF)
+                return dr * dr + dg * dg + db * db
+
+            grouped = {}
+            for seg_idx, rgb_int in pairs:
+                nearest = min(unique_anchors, key=lambda a: _dist(rgb_int, a))
+                grouped.setdefault(nearest, []).append(seg_idx)
 
         items = list(grouped.items())
         for idx, (rgb_int, segs) in enumerate(items):
@@ -379,7 +423,7 @@ class GoveeCloudClient:
                 {"segment": segs, "rgb": rgb_int},
             )
             if idx + 1 < len(items):
-                await asyncio.sleep(0.08)
+                await asyncio.sleep(0.12)
         return len(items)
 
     async def async_apply_scene(
