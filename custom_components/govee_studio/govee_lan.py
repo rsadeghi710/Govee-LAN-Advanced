@@ -9,12 +9,17 @@ import json
 import logging
 import socket
 import struct
+from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .const import COMMAND_PORT, DISCOVERY_PORT, LISTEN_PORT, MULTICAST_ADDR
 
 _LOGGER = logging.getLogger(__name__)
+
+# Minimum gap (seconds) between back-to-back UDP commands to the same fixture
+# so Govee MCUs (especially H60A1) do not drop packets.
+COMMAND_GAP_SECONDS = 0.07
 
 
 def is_valid_ipv4(value: str) -> bool:
@@ -55,19 +60,29 @@ def encode_pt_real_segments(
     main_color: str,
     include_main: bool = True,
 ) -> list[str]:
-    """Encode 20-byte XOR-checksummed Govee ptReal segment frames as base64."""
-    packets: list[str] = []
+    """Encode 20-byte XOR-checksummed Govee ptReal segment frames as base64.
+
+    Groups segments that share the same RGB color into a single 7-byte
+    little-endian bitmask packet (bytes 12..18) to dramatically cut UDP traffic.
+    """
     all_colors = list(segment_colors) + ([main_color] if include_main else [])
+    groups: dict[tuple[int, int, int], list[int]] = defaultdict(list)
     for idx, color in enumerate(all_colors):
-        r, g, b = hex_to_rgb(color)
-        seg_mask_lo = (1 << idx) if idx < 8 else 0
-        seg_mask_hi = (1 << (idx - 8)) if 8 <= idx < 16 else 0
+        if idx >= 56:
+            break
+        groups[hex_to_rgb(color)].append(idx)
+
+    packets: list[str] = []
+    for (r, g, b), indices in groups.items():
+        mask = 0
+        for idx in indices:
+            mask |= 1 << idx
+        mask_bytes = [(mask >> (8 * i)) & 0xFF for i in range(7)]
         frame = [
             0x33, 0x05, 0x15, 0x01,
             r, g, b,
             0x00, 0x00, 0x00, 0x00, 0x00,
-            seg_mask_lo, seg_mask_hi,
-            0x00, 0x00, 0x00, 0x00, 0x00,
+            *mask_bytes,
         ]
         frame.append(_xor_checksum(frame))
         packets.append(base64.b64encode(bytes(frame)).decode("ascii"))
@@ -84,6 +99,36 @@ def encode_razer_packet(colors: list[str]) -> str:
         payload.extend([r, g, b])
     payload.append(_xor_checksum(payload))
     return base64.b64encode(bytes(payload)).decode("ascii")
+
+
+def _pick_standard_color(
+    device: dict[str, Any],
+    changed_keys: set[str] | None = None,
+    prev_segments: list[str] | None = None,
+) -> str:
+    """Choose the best RGB hex to send in standard (single-color) LAN mode.
+
+    Fixes the bug where changing outer-ring segments on H60A1 kept re-sending
+    the unchanged main_color.
+    """
+    layout = device.get("layout_type", "ceiling_ring_main")
+    segments = list(device.get("segments") or [])
+    main_color = str(device.get("main_color") or (segments[0] if segments else "#FFB86C"))
+
+    if layout != "ceiling_ring_main":
+        return str(segments[0]) if segments else main_color
+
+    if changed_keys is not None:
+        if "main_color" in changed_keys and "segments" not in changed_keys:
+            return main_color
+        if "segments" in changed_keys and "main_color" not in changed_keys and segments:
+            if prev_segments:
+                for idx, col in enumerate(segments):
+                    if idx >= len(prev_segments) or col.upper() != str(prev_segments[idx]).upper():
+                        return str(col)
+            return str(segments[0])
+
+    return main_color
 
 
 class _GoveeUdpProtocol(asyncio.DatagramProtocol):
@@ -128,12 +173,21 @@ class GoveeLanClient:
         self._listen_transport: asyncio.DatagramTransport | None = None
         self._send_sock: socket.socket | None = None
         self._discovered: dict[str, dict[str, Any]] = {}
+        self._ip_locks: dict[str, asyncio.Lock] = {}
         self.available: bool = False
         self.listen_bound: bool = False
         self.last_error: str | None = None
         self.last_sent_to: str | None = None
         self.last_sent_at: str | None = None
+        self.last_cmd: str | None = None
         self.packets_sent: int = 0
+
+    def _lock_for(self, ip: str) -> asyncio.Lock:
+        lock = self._ip_locks.get(ip)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._ip_locks[ip] = lock
+        return lock
 
     def get_status(self) -> dict[str, Any]:
         return {
@@ -142,6 +196,7 @@ class GoveeLanClient:
             "last_error": self.last_error,
             "last_sent_to": self.last_sent_to,
             "last_sent_at": self.last_sent_at,
+            "last_cmd": self.last_cmd,
             "packets_sent": self.packets_sent,
         }
 
@@ -234,6 +289,9 @@ class GoveeLanClient:
             if ip not in (MULTICAST_ADDR, "255.255.255.255"):
                 self.last_sent_to = f"{ip}:{target_port}"
                 self.last_sent_at = datetime.now(timezone.utc).isoformat()
+                cmd = payload.get("msg", {}).get("cmd")
+                if cmd:
+                    self.last_cmd = str(cmd)
             return True
         except OSError as err:
             self.last_error = f"Send failed to {ip}:{target_port} ({err})"
@@ -246,7 +304,6 @@ class GoveeLanClient:
         await self.start()
         probe = {"msg": {"cmd": "scan", "data": {"account_topic": "reserve"}}}
 
-        # Send twice across both multicast and subnet broadcast for maximum reliability
         for _ in range(2):
             self._send_json(MULTICAST_ADDR, DISCOVERY_PORT, probe)
             self._send_json("255.255.255.255", DISCOVERY_PORT, probe)
@@ -255,72 +312,151 @@ class GoveeLanClient:
         return list(self._discovered.values())
 
     async def test_device(self, ip: str, port: int = COMMAND_PORT) -> dict[str, Any]:
-        """Send an unmistakable official LAN test sequence (on -> bright -> sky blue -> warm white)."""
+        """Send a spaced official LAN test sequence (on -> bright -> sky blue)."""
         if not is_valid_ipv4(ip):
             return {"sent": False, "error": "Invalid IPv4 address."}
-        ok_turn = self._send_json(ip, port, {"msg": {"cmd": "turn", "data": {"value": 1}}})
-        await asyncio.sleep(0.08)
-        ok_bri = self._send_json(ip, port, {"msg": {"cmd": "brightness", "data": {"value": 85}}})
-        await asyncio.sleep(0.08)
-        ok_col = self._send_json(
-            ip,
-            port,
-            {"msg": {"cmd": "colorwc", "data": {"color": {"r": 3, "g": 169, "b": 244}, "colorTemInKelvin": 0}}},
-        )
+        async with self._lock_for(ip):
+            ok_turn = self._send_json(ip, port, {"msg": {"cmd": "turn", "data": {"value": 1}}})
+            await asyncio.sleep(0.14)
+            ok_bri = self._send_json(ip, port, {"msg": {"cmd": "brightness", "data": {"value": 85}}})
+            await asyncio.sleep(0.14)
+            ok_col = self._send_json(
+                ip,
+                port,
+                {"msg": {"cmd": "colorwc", "data": {"color": {"r": 3, "g": 169, "b": 244}, "colorTemInKelvin": 0}}},
+            )
         return {
             "sent": bool(ok_turn or ok_bri or ok_col),
             "target": f"{ip}:{port}",
             "error": None if (ok_turn or ok_bri or ok_col) else self.last_error,
         }
 
-    async def apply_device_state(self, device: dict[str, Any]) -> bool:
-        """Dispatch power, brightness, and color/segment frame to one Govee device."""
+    async def apply_device_state(
+        self,
+        device: dict[str, Any],
+        changed_keys: set[str] | None = None,
+        prev_segments: list[str] | None = None,
+        force_all: bool = False,
+        is_animation_frame: bool = False,
+    ) -> bool:
+        """Dispatch only the needed power, brightness, and color/segment commands with safe pacing."""
         if not device.get("lan_enabled", False):
             return False
         ip = str(device.get("ip", "")).strip()
+        if not is_valid_ipv4(ip):
+            return False
         port = int(device.get("port", COMMAND_PORT))
         power = bool(device.get("power", True))
+        keys = changed_keys or set()
 
-        if not power:
-            return self._send_json(ip, port, {"msg": {"cmd": "turn", "data": {"value": 0}}})
-
-        master = int(device.get("brightness", 80))
-        ring_b = int(device.get("ring_brightness", 80))
-        main_b = int(device.get("main_brightness", 80))
-        layout = device.get("layout_type", "ceiling_ring_main")
-        effective_b = max(
-            1,
-            min(
-                100,
-                round((master / 100) * (max(ring_b, main_b) if layout == "ceiling_ring_main" else ring_b)),
-            ),
+        want_power = force_all or (not changed_keys) or ("power" in keys)
+        want_bri = force_all or (not changed_keys) or bool(
+            keys & {"brightness", "ring_brightness", "main_brightness"}
+        )
+        want_color = force_all or (not changed_keys) or bool(
+            keys & {"segments", "main_color", "color_temp_kelvin", "protocol_mode"}
         )
 
-        ok_on = self._send_json(ip, port, {"msg": {"cmd": "turn", "data": {"value": 1}}})
-        ok_bri = self._send_json(ip, port, {"msg": {"cmd": "brightness", "data": {"value": effective_b}}})
+        # Skip redundant turn/brightness packets during animation playback
+        if is_animation_frame:
+            want_power = False
+            want_bri = force_all or bool(keys & {"brightness", "ring_brightness", "main_brightness"})
+            want_color = True
 
-        protocol = device.get("protocol_mode", "standard")
-        segments = list(device.get("segments") or ["#FFB86C"])
-        main_color = str(device.get("main_color") or segments[0])
+        async with self._lock_for(ip):
+            if not power:
+                return self._send_json(ip, port, {"msg": {"cmd": "turn", "data": {"value": 0}}})
 
-        if protocol == "standard" or layout == "bulb":
-            r, g, b = hex_to_rgb(main_color if layout == "ceiling_ring_main" else segments[0])
-            ok_col = self._send_json(
-                ip,
-                port,
-                {"msg": {"cmd": "colorwc", "data": {"color": {"r": r, "g": g, "b": b}, "colorTemInKelvin": 0}}},
-            )
-            return ok_on or ok_bri or ok_col
+            sent_any = False
+            sent_prev = False
 
-        if protocol == "razer":
-            combined = segments + ([main_color] if layout == "ceiling_ring_main" else [])
-            pt = encode_razer_packet(combined)
-            return self._send_json(ip, port, {"msg": {"cmd": "razer", "data": {"pt": pt}}}) or ok_on
+            async def _pace() -> None:
+                nonlocal sent_prev
+                if sent_prev:
+                    await asyncio.sleep(COMMAND_GAP_SECONDS)
+                sent_prev = True
 
-        # ptReal segment packet dispatch
-        packets = encode_pt_real_segments(segments, main_color, include_main=(layout == "ceiling_ring_main"))
-        sent_any = False
-        for pt in packets:
-            if self._send_json(ip, port, {"msg": {"cmd": "ptReal", "data": {"command": [pt]}}}):
-                sent_any = True
-        return sent_any or ok_on
+            if want_power:
+                await _pace()
+                if self._send_json(ip, port, {"msg": {"cmd": "turn", "data": {"value": 1}}}):
+                    sent_any = True
+
+            if want_bri:
+                master = int(device.get("brightness", 80))
+                ring_b = int(device.get("ring_brightness", 80))
+                main_b = int(device.get("main_brightness", 80))
+                layout = device.get("layout_type", "ceiling_ring_main")
+                effective_b = max(
+                    1,
+                    min(
+                        100,
+                        round(
+                            (master / 100)
+                            * (max(ring_b, main_b) if layout == "ceiling_ring_main" else ring_b)
+                        ),
+                    ),
+                )
+                await _pace()
+                if self._send_json(
+                    ip, port, {"msg": {"cmd": "brightness", "data": {"value": effective_b}}}
+                ):
+                    sent_any = True
+
+            if want_color:
+                protocol = device.get("protocol_mode", "standard")
+                layout = device.get("layout_type", "ceiling_ring_main")
+                segments = list(device.get("segments") or ["#FFB86C"])
+                main_color = str(device.get("main_color") or segments[0])
+                kelvin = device.get("color_temp_kelvin")
+
+                # Explicit Kelvin white temperature takes precedence when set in standard mode
+                if (protocol == "standard" or layout == "bulb") and kelvin and int(kelvin) > 0:
+                    k_clamped = max(2000, min(9000, int(kelvin)))
+                    await _pace()
+                    if self._send_json(
+                        ip,
+                        port,
+                        {
+                            "msg": {
+                                "cmd": "colorwc",
+                                "data": {"color": {"r": 0, "g": 0, "b": 0}, "colorTemInKelvin": k_clamped},
+                            }
+                        },
+                    ):
+                        sent_any = True
+                elif protocol == "standard" or layout == "bulb":
+                    target_hex = _pick_standard_color(device, changed_keys, prev_segments)
+                    r, g, b = hex_to_rgb(target_hex)
+                    await _pace()
+                    if self._send_json(
+                        ip,
+                        port,
+                        {
+                            "msg": {
+                                "cmd": "colorwc",
+                                "data": {"color": {"r": r, "g": g, "b": b}, "colorTemInKelvin": 0},
+                            }
+                        },
+                    ):
+                        sent_any = True
+                elif protocol == "razer":
+                    combined = segments + ([main_color] if layout == "ceiling_ring_main" else [])
+                    pt = encode_razer_packet(combined)
+                    await _pace()
+                    if self._send_json(ip, port, {"msg": {"cmd": "razer", "data": {"pt": pt}}}):
+                        sent_any = True
+                else:
+                    # ptReal grouped bitmask packets (paced so the MCU never overflows)
+                    packets = encode_pt_real_segments(
+                        segments, main_color, include_main=(layout == "ceiling_ring_main")
+                    )
+                    for idx, pt in enumerate(packets):
+                        if sent_prev or idx > 0:
+                            await asyncio.sleep(0.04)
+                        sent_prev = True
+                        if self._send_json(
+                            ip, port, {"msg": {"cmd": "ptReal", "data": {"command": [pt]}}}
+                        ):
+                            sent_any = True
+
+            return sent_any

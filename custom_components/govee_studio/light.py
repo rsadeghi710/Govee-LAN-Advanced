@@ -6,6 +6,7 @@ from typing import Any
 
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
+    ATTR_COLOR_TEMP_KELVIN,
     ATTR_EFFECT,
     ATTR_RGB_COLOR,
     ColorMode,
@@ -50,8 +51,9 @@ class GoveeStudioLightEntity(LightEntity):
 
     _attr_has_entity_name = True
     _attr_name = None
-    _attr_color_mode = ColorMode.RGB
-    _attr_supported_color_modes = {ColorMode.RGB}
+    _attr_supported_color_modes = {ColorMode.RGB, ColorMode.COLOR_TEMP}
+    _attr_min_color_temp_kelvin = 2200
+    _attr_max_color_temp_kelvin = 6500
     _attr_supported_features = LightEntityFeature.EFFECT
 
     def __init__(self, coordinator: GoveeStudioCoordinator, device_id: str) -> None:
@@ -78,6 +80,19 @@ class GoveeStudioLightEntity(LightEntity):
     @property
     def available(self) -> bool:
         return self._dev is not None
+
+    @property
+    def color_mode(self) -> ColorMode:
+        if self._dev and self._dev.get("color_temp_kelvin"):
+            return ColorMode.COLOR_TEMP
+        return ColorMode.RGB
+
+    @property
+    def color_temp_kelvin(self) -> int | None:
+        if not self._dev:
+            return None
+        val = self._dev.get("color_temp_kelvin")
+        return int(val) if val else None
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -134,18 +149,26 @@ class GoveeStudioLightEntity(LightEntity):
             await self._coord.async_apply_preset(eff, [self._device_id])
             return
 
-        patch: dict[str, Any] = {"power": True}
+        patch: dict[str, Any] = {}
+        was_on = bool(self._dev and self._dev.get("power", False))
+        if not was_on or not kwargs:
+            patch["power"] = True
         if ATTR_BRIGHTNESS in kwargs:
             pct = max(1, min(100, round((kwargs[ATTR_BRIGHTNESS] / 255.0) * 100)))
             patch["brightness"] = pct
             patch["ring_brightness"] = pct
             patch["main_brightness"] = pct
-        if ATTR_RGB_COLOR in kwargs:
+        if ATTR_COLOR_TEMP_KELVIN in kwargs:
+            patch["color_temp_kelvin"] = max(2200, min(6500, int(kwargs[ATTR_COLOR_TEMP_KELVIN])))
+        elif ATTR_RGB_COLOR in kwargs:
             r, g, b = kwargs[ATTR_RGB_COLOR]
             hex_col = f"#{int(r):02X}{int(g):02X}{int(b):02X}"
             patch["main_color"] = hex_col
+            patch["color_temp_kelvin"] = None
             if self._dev:
                 patch["segments"] = [hex_col] * int(self._dev.get("segment_count", 13))
+        if not patch:
+            patch["power"] = True
         await self._coord.async_update_device_state(self._device_id, patch)
 
     async def async_turn_off(self, **kwargs: Any) -> None:

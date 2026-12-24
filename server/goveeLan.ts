@@ -39,14 +39,26 @@ export function encodePtRealSegmentPacket(
   mainColor: string,
   includeMain = true
 ): string[] {
-  const packets: string[] = [];
   const allColors = includeMain ? [...segmentColors, mainColor] : [...segmentColors];
+  const groups = new Map<string, { r: number; g: number; b: number; indices: number[] }>();
 
-  // Encode solid/grouped chunks of 4 segments per command frame (0x33 0x05 0x15 ...)
-  for (let i = 0; i < allColors.length; i++) {
+  for (let i = 0; i < Math.min(allColors.length, 56); i++) {
     const { r, g, b } = hexToRgb(allColors[i]);
-    const segMaskLo = i < 8 ? 1 << i : 0;
-    const segMaskHi = i >= 8 && i < 16 ? 1 << (i - 8) : 0;
+    const key = `${r},${g},${b}`;
+    const existing = groups.get(key);
+    if (existing) {
+      existing.indices.push(i);
+    } else {
+      groups.set(key, { r, g, b, indices: [i] });
+    }
+  }
+
+  const packets: string[] = [];
+  for (const { r, g, b, indices } of groups.values()) {
+    let mask = 0n;
+    for (const idx of indices) {
+      mask |= 1n << BigInt(idx);
+    }
     const frame = new Array<number>(19).fill(0);
     frame[0] = 0x33;
     frame[1] = 0x05;
@@ -55,13 +67,9 @@ export function encodePtRealSegmentPacket(
     frame[4] = r;
     frame[5] = g;
     frame[6] = b;
-    frame[7] = 0x00;
-    frame[8] = 0x00;
-    frame[9] = 0x00;
-    frame[10] = 0x00;
-    frame[11] = 0x00;
-    frame[12] = segMaskLo;
-    frame[13] = segMaskHi;
+    for (let byteIdx = 0; byteIdx < 7; byteIdx++) {
+      frame[12 + byteIdx] = Number((mask >> BigInt(byteIdx * 8)) & 0xffn);
+    }
     const checksum = xorChecksum(frame);
     packets.push(Buffer.from([...frame, checksum]).toString('base64'));
   }
@@ -301,7 +309,9 @@ export class GoveeLanEngine {
         device.layoutType === 'ceiling_ring_main' ? device.mainColor : device.segments[0] || device.mainColor
       );
       const ok1 = await this.applyPower(device, true);
+      await new Promise((res) => setTimeout(res, 70));
       const ok2 = await this.applyBrightness(device, masterBright);
+      await new Promise((res) => setTimeout(res, 70));
       const ok3 = await this.sendRaw(device.ip, device.port, {
         msg: { cmd: 'colorwc', data: { color: { r, g, b }, colorTemInKelvin: 0 } },
       });
@@ -324,16 +334,17 @@ export class GoveeLanEngine {
       return { sent: ok, packetsSent: ok ? 1 : 0, protocol: 'razer' };
     }
 
-    // Default: ptReal segment packet dispatch for H60A1 and multi-segment RGBIC devices
+    // Default: ptReal grouped segment packet dispatch with pacing
     const packets = encodePtRealSegmentPacket(
       device.segments,
       device.mainColor,
       device.layoutType === 'ceiling_ring_main'
     );
     let sentCount = 0;
-    for (const pt of packets) {
+    for (let i = 0; i < packets.length; i++) {
+      if (i > 0) await new Promise((res) => setTimeout(res, 40));
       const ok = await this.sendRaw(device.ip, device.port, {
-        msg: { cmd: 'ptReal', data: { command: [pt] } },
+        msg: { cmd: 'ptReal', data: { command: [packets[i]] } },
       });
       if (ok) sentCount++;
     }

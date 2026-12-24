@@ -360,22 +360,59 @@ class GoveeStudioCoordinator:
         dev = self.get_device(device_id)
         if not dev:
             raise KeyError("Device not found")
+
+        changed_keys: set[str] = set()
+        prev_segments = list(dev.get("segments") or [])
+
         for key in ("power", "brightness", "ring_brightness", "main_brightness", "main_color"):
             if key in patch:
+                if dev.get(key) != patch[key]:
+                    changed_keys.add(key)
                 dev[key] = patch[key]
+        if "color_temp_kelvin" in patch:
+            dev["color_temp_kelvin"] = int(patch["color_temp_kelvin"]) if patch["color_temp_kelvin"] else None
+            changed_keys.add("color_temp_kelvin")
         if "segments" in patch and isinstance(patch["segments"], list):
-            dev["segments"] = _resize_colors(patch["segments"], int(dev["segment_count"]), dev["main_color"])
+            new_segs = _resize_colors(patch["segments"], int(dev["segment_count"]), dev["main_color"])
+            if new_segs != prev_segments:
+                changed_keys.add("segments")
+            dev["segments"] = new_segs
+            # Switching to explicit RGB clears Kelvin white mode
+            if "color_temp_kelvin" not in patch:
+                dev["color_temp_kelvin"] = None
+        if "main_color" in patch and "color_temp_kelvin" not in patch:
+            dev["color_temp_kelvin"] = None
+
         for meta_key in ("name", "room", "sku", "ip", "port", "layout_type", "protocol_mode", "lan_enabled", "segment_count"):
             if meta_key in patch:
                 if meta_key == "ip" and not is_valid_ipv4(str(patch["ip"])):
                     raise ValueError("Invalid IPv4 address")
+                if meta_key == "protocol_mode" and dev.get(meta_key) != patch[meta_key]:
+                    changed_keys.add("protocol_mode")
                 dev[meta_key] = patch[meta_key]
         if "segment_count" in patch:
             dev["segment_count"] = max(1, min(40, int(dev["segment_count"])))
             dev["segments"] = _resize_colors(dev["segments"], int(dev["segment_count"]), dev["main_color"])
-        if any(k in patch for k in ("segments", "main_color")):
+        if any(k in patch for k in ("segments", "main_color", "color_temp_kelvin")):
             dev["active_preset_id"] = None
-        await self.lan.apply_device_state(dev)
+
+        # Only transmit hardware commands if control keys were present in the patch
+        control_keys = {
+            "power",
+            "brightness",
+            "ring_brightness",
+            "main_brightness",
+            "main_color",
+            "segments",
+            "color_temp_kelvin",
+            "protocol_mode",
+        }
+        if set(patch.keys()) & control_keys:
+            await self.lan.apply_device_state(
+                dev,
+                changed_keys=changed_keys or (set(patch.keys()) & control_keys),
+                prev_segments=prev_segments,
+            )
         await self.async_save()
         self._notify_listeners()
         return dev
@@ -394,6 +431,7 @@ class GoveeStudioCoordinator:
             if dev["id"] not in targets:
                 continue
             dev["power"] = True
+            dev["color_temp_kelvin"] = None
             dev["segments"] = _resize_colors(preset.get("ring_colors", []), int(dev["segment_count"]), preset.get("main_color", "#FFB86C"))
             dev["main_color"] = preset.get("main_color", "#FFB86C")
             dev["ring_brightness"] = int(preset.get("ring_brightness", 80))
@@ -401,7 +439,7 @@ class GoveeStudioCoordinator:
             dev["brightness"] = max(dev["ring_brightness"], dev["main_brightness"])
             dev["active_preset_id"] = preset["id"]
             dev["active_animation_id"] = None
-            await self.lan.apply_device_state(dev)
+            await self.lan.apply_device_state(dev, force_all=True)
             count += 1
         await self.async_save()
         self._notify_listeners()
@@ -469,12 +507,17 @@ class GoveeStudioCoordinator:
                         if not dev:
                             continue
                         frame = sample_animation(anim, progress, int(dev["segment_count"]))
+                        dev["color_temp_kelvin"] = None
                         dev["segments"] = frame["ring_colors"]
                         dev["main_color"] = frame["main_color"]
                         dev["ring_brightness"] = frame["ring_brightness"]
                         dev["main_brightness"] = frame["main_brightness"]
                         dev["brightness"] = max(frame["ring_brightness"], frame["main_brightness"])
-                        await self.lan.apply_device_state(dev)
+                        await self.lan.apply_device_state(
+                            dev,
+                            changed_keys={"segments", "main_color", "ring_brightness", "main_brightness", "brightness"},
+                            is_animation_frame=True,
+                        )
                     self._notify_listeners()
                     await asyncio.sleep(interval)
             except asyncio.CancelledError:

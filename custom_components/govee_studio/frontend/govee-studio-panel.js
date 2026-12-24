@@ -1,4 +1,4 @@
-/* Govee Studio — Native Home Assistant Custom Sidebar Panel (v1.1.0) */
+/* Govee Studio — Native Home Assistant Custom Sidebar Panel (v1.3.0) */
 
 const WARM_WHITES = [
   { k: '2.2k', name: 'Candlelight', hex: '#FF9338' },
@@ -75,10 +75,11 @@ class GoveeStudioPanel extends HTMLElement {
     this._activeId = '';
     this._syncBoth = false;
     this._selectedSegs = Array.from({ length: 13 }, (_, i) => i);
-    this._mainSel = false;
+    this._mainSel = true;
     this._pickerColor = '#FFB86C';
     this._toast = '';
     this._saveTimer = null;
+    this._pendingPatches = {};
     this._activeAnimId = '';
     this._activeKfIdx = 0;
     this._showAddDevice = false;
@@ -117,6 +118,12 @@ class GoveeStudioPanel extends HTMLElement {
       this._playback = res.playback || null;
       this._lanStatus = res.lan_status || {};
       this._activeId = this._devices[0]?.id || '';
+      const first = this._devices[0];
+      if (first) {
+        this._selectedSegs = Array.from({ length: first.segment_count || 13 }, (_, i) => i);
+        this._mainSel = first.protocol_mode === 'standard' || first.layout_type === 'bulb';
+        this._pickerColor = first.main_color || first.segments?.[0] || '#FFB86C';
+      }
       this._activeAnimId = this._animations[0]?.id || '';
       if (this._devices.length === 0) this._tab = 'devices';
       this._render();
@@ -140,21 +147,26 @@ class GoveeStudioPanel extends HTMLElement {
 
   _pushState(ids, patch) {
     for (const dev of this._devices) {
-      if (ids.includes(dev.id)) Object.assign(dev, patch);
+      if (ids.includes(dev.id)) {
+        Object.assign(dev, patch);
+        this._pendingPatches[dev.id] = { ...(this._pendingPatches[dev.id] || {}), ...patch };
+      }
     }
     this._render();
     clearTimeout(this._saveTimer);
     this._saveTimer = setTimeout(async () => {
-      for (const id of ids) {
+      const batch = this._pendingPatches;
+      this._pendingPatches = {};
+      for (const [id, merged] of Object.entries(batch)) {
         try {
-          const res = await this._api('PUT', `devices/${id}`, patch);
+          const res = await this._api('PUT', `devices/${id}`, merged);
           if (res?.lan_status) this._lanStatus = res.lan_status;
         } catch (err) {
           this._notify(`Update failed: ${err?.message || err}`);
         }
       }
       this._render();
-    }, 80);
+    }, 90);
   }
 
   _styles() {
@@ -392,6 +404,7 @@ class GoveeStudioPanel extends HTMLElement {
           <div class="ww-grid">
             ${WARM_WHITES.map((w) => `<button class="ww" data-ww="${w.hex}" title="${w.name}"><span class="ww-chip" style="background:${w.hex}"></span><span class="mono">${w.k}</span></button>`).join('')}
           </div>
+          ${isDual && dev.protocol_mode === 'standard' ? `<div class="muted" style="margin-top:10px;line-height:1.45">Standard LAN sends one color to the whole fixture. Switch to <strong>ptReal</strong> or <strong>Razer</strong> under <strong>Devices</strong> to test per-segment packets on your firmware.</div>` : ''}
           <div class="muted" style="margin-top:16px;font-weight:600">Quick Presets</div>
           <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
             ${this._presets.slice(0, 5).map((p) => `
@@ -477,7 +490,7 @@ class GoveeStudioPanel extends HTMLElement {
     return `
       <div class="row between" style="margin-bottom:12px">
         <div class="muted mono">
-          Port 4002: ${ls.listen_bound ? 'Listening' : 'Busy/Blocked'} · Sent: ${ls.packets_sent || 0}${ls.last_sent_to ? ` → ${esc(ls.last_sent_to)}` : ''}
+          Port 4002: ${ls.listen_bound ? 'Listening' : 'Busy/Blocked'} · Sent: ${ls.packets_sent || 0}${ls.last_cmd ? ` (${esc(ls.last_cmd)})` : ''}${ls.last_sent_to ? ` → ${esc(ls.last_sent_to)}` : ''}
         </div>
         <div class="row">
           <button class="btn" id="scan-lan" ${this._scanning ? 'disabled' : ''}>${this._scanning ? 'Scanning...' : 'Scan LAN'}</button>
@@ -636,7 +649,8 @@ class GoveeStudioPanel extends HTMLElement {
         this._activeId = el.dataset.pickDev;
         const d = this._activeDevice();
         this._selectedSegs = Array.from({ length: d?.segment_count || 13 }, (_, i) => i);
-        this._mainSel = false;
+        this._mainSel = d?.protocol_mode === 'standard' || d?.layout_type === 'bulb';
+        this._pickerColor = d?.main_color || d?.segments?.[0] || '#FFB86C';
         this._render();
       })
     );
@@ -719,7 +733,7 @@ class GoveeStudioPanel extends HTMLElement {
       this._pushState(this._targetIds(), patch);
     };
 
-    sr.querySelector('#color-input')?.addEventListener('input', (e) => applyColor(e.target.value));
+    sr.querySelector('#color-input')?.addEventListener('change', (e) => applyColor(e.target.value));
     sr.querySelectorAll('[data-ww]').forEach((el) => el.addEventListener('click', () => applyColor(el.dataset.ww)));
 
     sr.querySelector('#op-rotate')?.addEventListener('click', () => {
